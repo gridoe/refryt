@@ -19,10 +19,11 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
     let _edge = (!app.fs.open).then(|| widgets::CardEdge::new(ui, card, &app.palette));
     // What plays after the track playing, in the order it will: the rest of the list, or the
     // shuffle's order, which is drawn when shuffle goes on and then holds.
-    let upcoming = app
+    if app
         .q
-        .upcoming(app.repeat, app.radio.as_ref().map(|r| &r.chosen));
-    if upcoming.is_empty() {
+        .remaining(app.repeat, app.radio.as_ref().map(|r| &r.chosen))
+        == 0
+    {
         centered(app, ui, "Empty queue");
         return;
     }
@@ -45,6 +46,15 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
         if !(app.fs.open && app.fs.cover_in_drawer) {
             now_playing(app, ui);
         }
+        // Snapshot the upcoming indices *after* `now_playing` (whose menu can edit the queue)
+        // and defer header actions until after `rows` finishes: mutating `app.q` while `mine`
+        // and `radio` still hold indices from before the edit would index past `q.tracks()`.
+        let upcoming = app
+            .q
+            .upcoming(app.repeat, app.radio.as_ref().map(|r| &r.chosen));
+        if upcoming.is_empty() {
+            return;
+        }
         // The listener's own songs still to come, then the radio after them under its own
         // "Autoplay" header, as the site splits them. With none of theirs left — a mix, a song's
         // radio, a playlist played out — only that header shows.
@@ -53,27 +63,44 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
             .chosen_before_radio(app.repeat, app.radio.as_ref().map(|r| &r.chosen))
             .min(upcoming.len());
         let (mine, radio) = upcoming.split_at(own);
+        let mut header_action = None;
         let mut picks = Vec::new();
         if mine.is_empty() {
-            next_up(app, ui, "Autoplay", true, false);
+            header_action = header_action.or(next_up(app, ui, "Autoplay", true, false));
             picks.push((rows(app, ui, radio), radio));
         } else {
-            next_up(app, ui, "Next up", false, true);
+            header_action = header_action.or(next_up(app, ui, "Next up", false, true));
             picks.push((rows(app, ui, mine), mine));
             if !radio.is_empty() {
-                next_up(app, ui, "Autoplay", true, false);
+                header_action = header_action.or(next_up(app, ui, "Autoplay", true, false));
                 // Its own id space: both lists number their rows from 0.
                 let out = ui.push_id("autoplay", |ui| rows(app, ui, radio)).inner;
                 picks.push((out, radio));
             }
         }
+        match header_action {
+            Some(HeaderAction::Filter(i)) => {
+                app.filter_radio(i);
+                return;
+            }
+            Some(HeaderAction::Clear) => {
+                app.clear_up_next();
+                return;
+            }
+            None => {}
+        }
+        let mut acted = false;
         let mut click = None;
         for (out, list) in picks {
             // Forwarded before the click: a menu choice arrives with no row click.
             if let Some(action) = out.action {
                 app.row_action(action);
+                acted = true;
             }
             click = click.or(out.click.map(|c| (c, list)));
+        }
+        if acted {
+            return;
         }
         let i = match click {
             Some((ListClick::Row(i), list)) => list[i],
@@ -128,39 +155,67 @@ fn section(app: &App, ui: &mut egui::Ui, gap: f32, label: &str) {
     ui.add_space(4.0);
 }
 
+/// An action clicked on one of the section headers, returned so [`panel`] applies it only after
+/// the upcoming rows have finished rendering against the current queue snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderAction {
+    Filter(usize),
+    Clear,
+}
+
 /// A section label — "Next up", "Autoplay" — with the radio's filter at its right end
 /// ("All ▾") when `filter` asks for it: the site's chip row, folded into the label of the part
 /// it changes. Only while there is a radio to filter — Autoplay on and a radio that came with
 /// filters. `clear` puts a quiet ✕ there instead, which clears the listener's own songs.
-fn next_up(app: &mut App, ui: &mut egui::Ui, label: &str, filter: bool, clear: bool) {
+///
+/// Takes `&App` rather than `&mut App` so a click cannot mutate `app.q` before [`rows`] finishes
+/// indexing it on the same frame.
+fn next_up(
+    app: &App,
+    ui: &mut egui::Ui,
+    label: &str,
+    filter: bool,
+    clear: bool,
+) -> Option<HeaderAction> {
     let filters = app
         .radio
         .as_ref()
         .filter(|_| filter && app.settings.autoplay)
         .filter(|r| !r.filters.is_empty())
-        .map(|r| (r.filters.clone(), r.filtering.is_some()));
+        .map(|r| (r.filters.as_slice(), r.filtering.is_some()));
     if filters.is_none() && !clear {
         section(app, ui, 8.0, label);
-        return;
+        return None;
     }
+    next_up_controls(ui, &app.palette, label, filters, clear).0
+}
+
+fn next_up_controls(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    label: &str,
+    filters: Option<(&[crate::innertube::QueueFilter], bool)>,
+    clear: bool,
+) -> (Option<HeaderAction>, Option<egui::Rect>) {
     ui.add_space(8.0);
     let mut picked = None;
     let mut cleared = false;
+    let mut clear_rect = None;
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new(label)
                 .font(theme::semibold(12.0))
-                .color(app.palette.secondary),
+                .color(palette.secondary),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // Near the card's edge, where the pointer arrives from the rows' right end.
             ui.add_space(2.0);
             if clear {
-                cleared = widgets::label_x(ui, &app.palette)
-                    .hint("Clear queue")
-                    .clicked();
+                let response = widgets::label_x(ui, palette).hint("Clear queue");
+                clear_rect = Some(response.rect);
+                cleared = response.clicked();
             }
-            if let Some((filters, busy)) = &filters {
+            if let Some((filters, busy)) = filters {
                 let current = filters
                     .iter()
                     .find(|f| f.selected)
@@ -168,22 +223,20 @@ fn next_up(app: &mut App, ui: &mut egui::Ui, label: &str, filter: bool, clear: b
                 let labels: Vec<&str> = filters.iter().map(|f| f.label.as_str()).collect();
                 picked = widgets::text_dropdown(
                     ui,
-                    &app.palette,
+                    palette,
                     egui::Id::new("upnext-radio-filter"),
                     current,
                     &labels,
-                    *busy,
+                    busy,
                 );
             }
         });
     });
     ui.add_space(4.0);
-    if let Some(i) = picked {
-        app.filter_radio(i);
-    }
-    if cleared {
-        app.clear_up_next();
-    }
+    let action = cleared
+        .then_some(HeaderAction::Clear)
+        .or_else(|| picked.map(HeaderAction::Filter));
+    (action, clear_rect)
 }
 
 /// One run of Up next's rows: `list` holds queue indices, in play order.
@@ -339,5 +392,121 @@ fn now_playing(app: &mut App, ui: &mut egui::Ui) {
         // same as clicking it anywhere else it appears.
         Some(ListClick::Row(_)) => app.toggle_playback(),
         None => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+    use crate::app::RepeatMode;
+    use crate::model::{ArtistLink, ChartTrend, LikeStatus, Track};
+    use crate::queue::PlayQueue;
+
+    fn track(id: &str) -> Track {
+        Track {
+            video_id: id.to_owned(),
+            title: id.to_owned(),
+            artists: vec![ArtistLink::plain("Someone")],
+            album: None,
+            album_id: None,
+            duration: None,
+            plays: None,
+            explicit: false,
+            like: LikeStatus::Indifferent,
+            in_library: false,
+            library_add: None,
+            library_remove: None,
+            set_video_id: None,
+            thumbnail: None,
+            rank: None,
+            trend: ChartTrend::Unknown,
+            wide: false,
+            local_path: None,
+        }
+    }
+
+    /// Regression for #42: clicking the Clear queue ✕ in the "Next up" header used to mutate
+    /// `app.q` immediately, shrinking `q.tracks()` before the stale `mine`/`radio` slices were
+    /// indexed on the same frame (`index out of bounds: the len is 43 but the index is 43`).
+    #[test]
+    fn clearing_up_next_defers_queue_mutation_until_after_rows_index_the_snapshot() {
+        use egui::{Event, PointerButton, Pos2, vec2};
+
+        let mut tracks = vec![track("playing"), track("chosen")];
+        for i in 0..42 {
+            tracks.push(track(&format!("radio-{i}")));
+        }
+        let chosen: HashSet<String> = ["playing", "chosen"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut q = PlayQueue::new(7);
+        q.restore_session(tracks, Some(0), None, false, Some(&chosen));
+        assert_eq!(q.tracks().len(), 44);
+
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let palette = crate::theme::Palette::dark();
+
+        let mut t = 0.0;
+        let clear_rect = std::cell::Cell::new(None);
+        let mut action = None;
+        let mut pass = |events: Vec<Event>, q: &PlayQueue| {
+            t += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(400.0, 600.0))),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let upcoming = q.upcoming(RepeatMode::Off, Some(&chosen));
+                let own = q
+                    .chosen_before_radio(RepeatMode::Off, Some(&chosen))
+                    .min(upcoming.len());
+                let (mine, radio) = upcoming.split_at(own);
+                let (picked, rect) = next_up_controls(ui, &palette, "Next up", None, true);
+                clear_rect.set(rect);
+                action = picked;
+                // Both slices still index `q.tracks()` cleanly on the click frame (including 43).
+                for &index in mine.iter().chain(radio.iter()) {
+                    let _ = &q.tracks()[index];
+                }
+            })
+            .drop_without_applying_deltas();
+        };
+
+        pass(vec![], &q);
+        let pos = clear_rect.get().expect("clear button laid out").center();
+        pass(
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &q,
+        );
+        assert_eq!(action, Some(HeaderAction::Clear));
+        assert_eq!(
+            q.tracks().len(),
+            44,
+            "queue must not shrink before rows finish"
+        );
+
+        // Deferred action runs after the rows finish.
+        assert_eq!(q.clear_up_next(RepeatMode::Off, Some(&chosen)), 1);
+        assert_eq!(q.tracks().len(), 43);
     }
 }
