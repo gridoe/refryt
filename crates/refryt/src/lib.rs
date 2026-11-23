@@ -29,6 +29,10 @@ pub mod emoji;
 pub mod entity_stats;
 pub mod flatpak;
 pub mod history_poll;
+/// Hyprland on Wayland: hiding the app's own window to the tray and back through a special
+/// workspace.
+#[cfg(target_os = "linux")]
+pub mod hyprland;
 pub mod icons;
 pub mod images;
 pub mod innertube;
