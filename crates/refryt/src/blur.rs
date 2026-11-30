@@ -310,7 +310,7 @@ mod windows {
             // the window is active once there is a visible window to tell.
             // SAFETY: the live window, on its own thread.
             if on && !self.activated && unsafe { IsWindowVisible(h) } != 0 {
-                unsafe { DefWindowProcW(h, WM_NCACTIVATE, 1, 0) };
+                unsafe { DefWindowProcW(h, WM_NCACTIVATE, 1, NO_CAPTION_PAINT) };
                 self.activated = true;
             }
         }
@@ -364,9 +364,15 @@ mod windows {
         }
     }
 
+    /// `WM_NCACTIVATE`'s `lParam` for "do not repaint the non-client area". Without it the
+    /// default procedure paints a classic caption, "Refryt" on grey, into the top of the
+    /// redirection surface on every focus change, and wherever the window is see-through that
+    /// shows: in fullscreen, a grey bar across the top whenever the window is not focused.
+    const NO_CAPTION_PAINT: LPARAM = -1;
+
     /// Keeps the redirection surface black — erased black instead of left to the (absent)
-    /// class brush, and repainted after a resize grows it — and the backdrop live while the
-    /// window is inactive.
+    /// class brush, repainted after a resize grows it, and never painted a caption on — and the
+    /// backdrop live while the window is inactive.
     unsafe extern "system" fn subclass(
         h: HWND,
         msg: u32,
@@ -379,11 +385,18 @@ mod windows {
             unsafe { fill_black(h, wparam as HDC) };
             return 1;
         }
+        // winit reads only `wparam` here (it tracks focus by it) and hands the rest on to the
+        // default procedure, so this reaches the one that would paint the caption.
+        let lparam = if msg == WM_NCACTIVATE {
+            NO_CAPTION_PAINT
+        } else {
+            lparam
+        };
         let result = unsafe { DefSubclassProc(h, msg, wparam, lparam) };
         match msg {
             WM_SIZE => unsafe { paint_black(h) },
             WM_NCACTIVATE if wparam == 0 && BACKDROP_ON.load(Ordering::Relaxed) => unsafe {
-                DefWindowProcW(h, WM_NCACTIVATE, 1, lparam);
+                DefWindowProcW(h, WM_NCACTIVATE, 1, NO_CAPTION_PAINT);
             },
             _ => {}
         }
