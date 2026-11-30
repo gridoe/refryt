@@ -36,9 +36,40 @@ pub fn set(ctx: &egui::Context, on: bool) {
         macos::set(on);
         ctx.request_repaint();
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    windows::set(ctx, on);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+    }
+}
+
+/// Windows: fullscreen from a maximized window left the taskbar's strip uncovered. winit keeps
+/// the window maximized while fullscreen, and for a maximized undecorated window it trims the
+/// client area to the monitor's work area (its `WM_NCCALCSIZE`), so the bottom 48 px or so of a
+/// 1080 px screen were window with nothing drawn in them. So the window is restored first and
+/// maximized again when fullscreen ends.
+#[cfg(target_os = "windows")]
+mod windows {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Whether the window was maximized when fullscreen began.
+    static WAS_MAXIMIZED: AtomicBool = AtomicBool::new(false);
+
+    pub fn set(ctx: &egui::Context, on: bool) {
+        if on {
+            let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            WAS_MAXIMIZED.store(maximized, Ordering::SeqCst);
+            if maximized {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            if WAS_MAXIMIZED.swap(false, Ordering::SeqCst) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+        }
     }
 }
 
