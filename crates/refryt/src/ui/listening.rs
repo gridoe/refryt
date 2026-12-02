@@ -62,7 +62,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     crate::ui::page_scroll(app, "stats").show(ui, |ui| {
-        title_row(app, ui, "Stats");
+        title_row(app, ui, "Stats", Some(&report));
         range_chips(app, ui, report.elsewhere);
         if !app.settings.listening_stats {
             ui.add_space(8.0);
@@ -92,15 +92,17 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
-/// The page's title, with when plays from other devices were last looked for and a button to
-/// look now at its right end. That part shows only where the look happens at all: signed in,
-/// with stats on.
-fn title_row(app: &mut App, ui: &mut egui::Ui, title: &str) {
+/// The page's title, with the Wrapped image download button (on the main Stats page) and — when
+/// signed in with stats on — when plays from other devices were last looked for and a button to
+/// look now.
+fn title_row(app: &mut App, ui: &mut egui::Ui, title: &str, export: Option<&Report>) {
     let p = app.palette;
-    if !app.signed_in() || !app.settings.listening_stats {
+    let show_sync = app.signed_in() && app.settings.listening_stats;
+    if !show_sync && export.is_none() {
         page_title(ui, &p, title);
         return;
     }
+    let can_export = export.is_some_and(|r| r.plays > 0) && !app.wrapped_exporting;
     let text = if app.history_checking {
         "Updating…".to_owned()
     } else {
@@ -110,7 +112,7 @@ fn title_row(app: &mut App, ui: &mut egui::Ui, title: &str) {
             None => "Not updated yet".to_owned(),
         }
     };
-    let mut check = false;
+    let (mut check, mut download) = (false, false);
     ui.add_space((theme::PAGE_INSET_X - crate::ui::PAGE_TITLE_LEAD).max(0.0));
     ui.horizontal(|ui| {
         ui.label(
@@ -120,25 +122,53 @@ fn title_row(app: &mut App, ui: &mut egui::Ui, title: &str) {
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let button = ui.add_enabled_ui(!app.history_checking && !app.offline, |ui| {
-                widgets::icon_button(ui, &p, Icon::RefreshCw, 14.0, false)
-                    .hint("Get plays from your other devices")
-            });
-            check = button.inner.clicked();
-            ui.label(
-                egui::RichText::new(text)
-                    .font(theme::regular(12.0))
-                    .color(p.dim),
-            );
+            if export.is_some() {
+                let dl = ui.add_enabled_ui(can_export, |ui| {
+                    widgets::icon_button(ui, &p, Icon::Download, 14.0, false)
+                        .hint("Download wrapped image")
+                });
+                download = dl.inner.clicked();
+            }
+            if show_sync {
+                let button = ui.add_enabled_ui(!app.history_checking && !app.offline, |ui| {
+                    widgets::icon_button(ui, &p, Icon::RefreshCw, 14.0, false)
+                        .hint("Get plays from your other devices")
+                });
+                check = button.inner.clicked();
+                ui.label(
+                    egui::RichText::new(text)
+                        .font(theme::regular(12.0))
+                        .color(p.dim),
+                );
+            }
         });
     });
     ui.add_space(10.0);
     if check {
         app.check_history_now();
     }
-    // "3 min ago" has to move on by itself on an app with nothing else to paint.
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_secs(30));
+    if download
+        && let Some(report) = export
+        && let Some(dest) = wrapped_save_path(report.range)
+    {
+        app.export_wrapped(report, dest);
+    }
+    if show_sync {
+        // "3 min ago" has to move on by itself on an app with nothing else to paint.
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(30));
+    }
+}
+
+fn wrapped_save_path(range: StatsRange) -> Option<std::path::PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(file) = std::env::var_os("REFRYT_WRAPPED_OUT") {
+        return Some(file.into());
+    }
+    rfd::FileDialog::new()
+        .set_file_name(crate::wrapped::default_filename(range))
+        .add_filter("PNG image", &["png"])
+        .save_file()
 }
 
 /// "just now", "3 min ago", "2 h ago".
@@ -546,7 +576,7 @@ pub fn top_page(app: &mut App, ui: &mut egui::Ui, list: TopList) {
         return;
     };
     crate::ui::page_scroll(app, title).show(ui, |ui| {
-        title_row(app, ui, title);
+        title_row(app, ui, title, None);
         range_chips(app, ui, report.elsewhere);
         ui.add_space(12.0);
         let items = match list {

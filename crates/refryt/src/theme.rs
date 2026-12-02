@@ -544,6 +544,9 @@ pub fn bold(size: f32) -> egui::FontId {
     egui::FontId::new(size, FAMILY_BOLD.clone())
 }
 
+pub(crate) const INTER_FONT: &[u8] = include_bytes!("../../../assets/fonts/InterVariable.ttf");
+pub(crate) const NOTO_EMOJI_FONT: &[u8] = include_bytes!("../../../assets/fonts/NotoEmoji.ttf");
+
 /// Inter is a variable font, but egui picks one instance per registered face. Registering the
 /// same bytes several times, each pinned to a different `wght` coordinate, is how you get real
 /// weights rather than faked ones.
@@ -552,7 +555,7 @@ pub(crate) fn install_fonts(ctx: &egui::Context) {
     use egui::{FontData, FontDefinitions, FontFamily};
     use std::sync::Arc;
 
-    const INTER: &[u8] = include_bytes!("../../../assets/fonts/InterVariable.ttf");
+    let inter = INTER_FONT;
     // Playlist names are full of emoji. egui's bundled emoji faces are a 2006-era subset — 🗿 and
     // ↖️ are there, 🫧 is not, and a codepoint no face covers is drawn as a replacement box. Noto
     // Emoji (OFL, monochrome) covers the modern set, including the VARIATION SELECTOR-16 that
@@ -561,10 +564,10 @@ pub(crate) fn install_fonts(ctx: &egui::Context) {
     // Monochrome is the ceiling, not a preference: epaint rasterises glyph *outlines* through
     // skrifa and reads neither COLR nor the CBDT bitmaps that `NotoColorEmoji.ttf` is made of, so
     // a colour face here would render nothing at all.
-    const NOTO_EMOJI: &[u8] = include_bytes!("../../../assets/fonts/NotoEmoji.ttf");
+    let noto_emoji = NOTO_EMOJI_FONT;
 
     let weighted = |weight: f32| {
-        let mut data = FontData::from_static(INTER);
+        let mut data = FontData::from_static(inter);
         data.tweak.coords = VariationCoords::new([(b"wght", weight)]);
         Arc::new(data)
     };
@@ -573,7 +576,7 @@ pub(crate) fn install_fonts(ctx: &egui::Context) {
     fonts.font_data.insert("inter".to_owned(), weighted(400.0));
     fonts.font_data.insert(
         EMOJI.to_owned(),
-        Arc::new(FontData::from_static(NOTO_EMOJI)),
+        Arc::new(FontData::from_static(noto_emoji)),
     );
     fonts
         .font_data
@@ -595,7 +598,7 @@ pub(crate) fn install_fonts(ctx: &egui::Context) {
     // for the one machine in ten that has no CJK installed at all; without one, titles fall
     // back to the boxes they were, which was never this code's making.
     let mut cjk_names = Vec::new();
-    for (name, bytes) in system_cjk_fonts() {
+    for &(name, bytes) in system_cjk_fonts() {
         fonts
             .font_data
             .insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
@@ -635,82 +638,86 @@ pub(crate) fn install_fonts(ctx: &egui::Context) {
 /// be resident. `std::fs::read` would keep the whole file in a process-lifetime heap `Vec`
 /// (the largest single line item in the idle figure on any machine with `noto-cjk`); a map is
 /// file-backed and only the pages holding glyphs actually drawn are ever faulted in.
-fn system_cjk_fonts() -> Vec<(&'static str, &'static [u8])> {
-    #[cfg(target_os = "windows")]
-    const GROUPS: &[(&str, &[&str])] = &[
-        (
-            "system-cjk-jp",
+pub(crate) fn system_cjk_fonts() -> &'static [(&'static str, &'static [u8])] {
+    static FONTS: std::sync::OnceLock<Vec<(&'static str, &'static [u8])>> =
+        std::sync::OnceLock::new();
+    FONTS.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        const GROUPS: &[(&str, &[&str])] = &[
+            (
+                "system-cjk-jp",
+                &[
+                    // Yu Gothic ships on Windows 10 and 11; Meiryo and MS Gothic are the older
+                    // installs.
+                    r"C:\Windows\Fonts\YuGothM.ttc",
+                    r"C:\Windows\Fonts\meiryo.ttc",
+                    r"C:\Windows\Fonts\msgothic.ttc",
+                ],
+            ),
+            (
+                "system-cjk-kr",
+                &[
+                    r"C:\Windows\Fonts\malgun.ttf",
+                    r"C:\Windows\Fonts\gulim.ttc",
+                    r"C:\Windows\Fonts\batang.ttc",
+                ],
+            ),
+            (
+                "system-cjk-sc",
+                &[
+                    r"C:\Windows\Fonts\msyh.ttc",
+                    r"C:\Windows\Fonts\msjh.ttc",
+                    r"C:\Windows\Fonts\simsun.ttc",
+                ],
+            ),
+        ];
+        // macOS ships these with the system; PingFang lives in a private framework, so Hiragino Sans
+        // GB stands in for Simplified Chinese.
+        #[cfg(target_os = "macos")]
+        const GROUPS: &[(&str, &[&str])] = &[
+            (
+                "system-cjk-jp",
+                &[
+                    "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+                    "/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc",
+                ],
+            ),
+            (
+                "system-cjk-kr",
+                &["/System/Library/Fonts/AppleSDGothicNeo.ttc"],
+            ),
+            (
+                "system-cjk-sc",
+                &[
+                    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                    "/System/Library/Fonts/STHeiti Light.ttc",
+                ],
+            ),
+        ];
+        // Fedora and Arch keep Noto under `opentype/noto`, Debian and KDE under `noto-cjk`; the
+        // Regular weight is preferred so titles match the UI's own voice, and the DemiLight
+        // commonly-installed variant fills in where it does not exist.
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        const GROUPS: &[(&str, &[&str])] = &[(
+            "system-cjk",
             &[
-                // Yu Gothic ships on Windows 10 and 11; Meiryo and MS Gothic are the older
-                // installs.
-                r"C:\Windows\Fonts\YuGothM.ttc",
-                r"C:\Windows\Fonts\meiryo.ttc",
-                r"C:\Windows\Fonts\msgothic.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-DemiLight.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-DemiLight.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK.ttc",
             ],
-        ),
-        (
-            "system-cjk-kr",
-            &[
-                r"C:\Windows\Fonts\malgun.ttf",
-                r"C:\Windows\Fonts\gulim.ttc",
-                r"C:\Windows\Fonts\batang.ttc",
-            ],
-        ),
-        (
-            "system-cjk-sc",
-            &[
-                r"C:\Windows\Fonts\msyh.ttc",
-                r"C:\Windows\Fonts\msjh.ttc",
-                r"C:\Windows\Fonts\simsun.ttc",
-            ],
-        ),
-    ];
-    // macOS ships these with the system; PingFang lives in a private framework, so Hiragino Sans
-    // GB stands in for Simplified Chinese.
-    #[cfg(target_os = "macos")]
-    const GROUPS: &[(&str, &[&str])] = &[
-        (
-            "system-cjk-jp",
-            &[
-                "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
-                "/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc",
-            ],
-        ),
-        (
-            "system-cjk-kr",
-            &["/System/Library/Fonts/AppleSDGothicNeo.ttc"],
-        ),
-        (
-            "system-cjk-sc",
-            &[
-                "/System/Library/Fonts/Hiragino Sans GB.ttc",
-                "/System/Library/Fonts/STHeiti Light.ttc",
-            ],
-        ),
-    ];
-    // Fedora and Arch keep Noto under `opentype/noto`, Debian and KDE under `noto-cjk`; the
-    // Regular weight is preferred so titles match the UI's own voice, and the DemiLight
-    // commonly-installed variant fills in where it does not exist.
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    const GROUPS: &[(&str, &[&str])] = &[(
-        "system-cjk",
-        &[
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-DemiLight.ttc",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-DemiLight.ttc",
-            "/usr/share/fonts/noto-cjk/NotoSansCJK.ttc",
-        ],
-    )];
+        )];
 
-    GROUPS
-        .iter()
-        .filter_map(|(name, paths)| {
-            paths
-                .iter()
-                .find_map(|path| mapped_font(path).map(|bytes| (*name, bytes)))
-        })
-        .collect()
+        GROUPS
+            .iter()
+            .filter_map(|(name, paths)| {
+                paths
+                    .iter()
+                    .find_map(|path| mapped_font(path).map(|bytes| (*name, bytes)))
+            })
+            .collect()
+    })
 }
 
 /// Map a font file and leak the mapping — see [`system_cjk_fonts`] for why a map, and why
