@@ -18,6 +18,9 @@ egui_extras.workspace = true
 image.workspace = true
 memmap2 = "0.9"
 skrifa = "0.44"
+# Offscreen PNG rendering for the Stats page's shareable wrapped card (`wrapped.rs`). Already
+# compiled for `egui_extras`' SVG loader, at this version, so it adds an edge rather than a crate.
+tiny-skia = "0.11"
 # No `charset`: YouTube's InnerTube responses are UTF-8 JSON and the code never calls
 # `text_with_charset`, so `encoding_rs` (1.6 MB) + `mime` would add size for no use.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "gzip", "cookies", "http2"] }

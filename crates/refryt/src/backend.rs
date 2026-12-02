@@ -282,6 +282,10 @@ pub enum Event {
     TakeoutImported {
         result: Result<crate::takeout::Summary, String>,
     },
+    /// A wrapped stats image has finished rendering and writing to disk.
+    WrappedExported {
+        result: Result<std::path::PathBuf, String>,
+    },
     /// The account's history has been compared with the last look. Empty, and not `ok`, if the
     /// check failed.
     HistoryChecked {
@@ -659,6 +663,40 @@ async fn fetch_bytes(http: &reqwest::Client, url: &str) -> anyhow::Result<bytes:
         .error_for_status()?
         .bytes()
         .await?)
+}
+
+/// Look up the #1 artist's actual portrait on YouTube Music so the wrapped card shows the artist
+/// rather than a song cover. Falls back to `None` quickly when offline or unfound.
+async fn resolve_artist_photo(api: &Api, id: Option<&str>, name: Option<&str>) -> Option<String> {
+    let timeout = std::time::Duration::from_secs(4);
+    if let Some(id) = id.filter(|s| !s.is_empty())
+        && let Ok(Ok(artist)) = tokio::time::timeout(timeout, api.get_artist(id)).await
+        && let Some(url) = artist.thumbnail.or(artist.hero)
+    {
+        return Some(url.to_string());
+    }
+    let name = name.filter(|s| !s.is_empty())?;
+    let hits = tokio::time::timeout(
+        timeout,
+        api.search_scoped(name, crate::model::SearchScope::Artists),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let target = name.to_lowercase();
+    hits.iter()
+        .find_map(|entry| match entry {
+            crate::model::Entry::Artist(a) if a.name.to_lowercase() == target => {
+                a.thumbnail.as_deref().map(str::to_owned)
+            }
+            _ => None,
+        })
+        .or_else(|| {
+            hits.iter().find_map(|entry| match entry {
+                crate::model::Entry::Artist(a) => a.thumbnail.as_deref().map(str::to_owned),
+                _ => None,
+            })
+        })
 }
 
 /// A single/album track's `wide: true` id points at a music-video upload, with no separate
@@ -1733,6 +1771,54 @@ impl Backend {
                 },
             };
             Self::emit(&tx, &ctx, event);
+        });
+    }
+
+    /// Fetch the #1 artist's portrait (falling back to the #1 song's cover), render the Wrapped
+    /// PNG off-thread, and write it to `dest`. Never fails solely because art could not be fetched.
+    pub fn export_wrapped(
+        &self,
+        data: crate::wrapped::CardData,
+        palette: crate::theme::Palette,
+        dest: std::path::PathBuf,
+    ) {
+        let (api, tx, ctx, http) = (
+            Arc::clone(&self.api),
+            self.tx.clone(),
+            self.ctx.clone(),
+            self.http.clone(),
+        );
+        self.rt.spawn(async move {
+            let artist_photo = resolve_artist_photo(
+                &api,
+                data.top_artist_id.as_deref(),
+                data.top_artist_name.as_deref(),
+            )
+            .await;
+            let best_url = artist_photo.as_deref().or(data.cover_url.as_deref());
+            let cover = match best_url {
+                Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
+                    let sized = images::sized_url(url, 800);
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(6),
+                        fetch_bytes(&http, &sized),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                }
+                _ => None,
+            };
+            let result =
+                tokio::task::spawn_blocking(move || -> anyhow::Result<std::path::PathBuf> {
+                    let png = crate::wrapped::render_png(&data, &palette, cover.as_deref())?;
+                    std::fs::write(&dest, png)?;
+                    Ok(dest)
+                })
+                .await
+                .map_err(|e| format!("{e}"))
+                .and_then(|r| r.map_err(|e| format!("{e:#}")));
+            Self::emit(&tx, &ctx, Event::WrappedExported { result });
         });
     }
 

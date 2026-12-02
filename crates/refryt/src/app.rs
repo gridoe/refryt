@@ -1531,6 +1531,8 @@ pub struct App {
     songs_asked: std::collections::HashSet<String>,
     /// A Takeout export is on its way into the play log.
     pub(crate) takeout_importing: bool,
+    /// A wrapped stats image is being rendered and saved.
+    pub(crate) wrapped_exporting: bool,
     /// When the account's history was last asked for.
     history_checked: Option<Instant>,
     pub(crate) history_checking: bool,
@@ -2248,6 +2250,7 @@ impl App {
             looking_up_songs: false,
             songs_asked: Default::default(),
             takeout_importing: false,
+            wrapped_exporting: false,
             history_checked: None,
             history_checking: false,
             history_done: None,
@@ -6097,6 +6100,13 @@ impl App {
                 }
                 Event::EntityStatsLoaded { .. } | Event::EntityStatsFailed { .. } => {}
                 Event::TakeoutImported { result } => self.takeout_imported(result),
+                Event::WrappedExported { result } => {
+                    self.wrapped_exporting = false;
+                    match result {
+                        Ok(_) => self.toast("Wrapped image saved"),
+                        Err(e) => self.toast_error(&format!("Couldn't save image: {e}")),
+                    }
+                }
                 Event::HistoryChecked { found, ok } => {
                     self.history_checking = false;
                     self.history_done = Some((Instant::now(), ok));
@@ -8077,6 +8087,19 @@ impl App {
         if !self.takeout_importing {
             self.takeout_importing = true;
             self.backend.import_takeout(path);
+        }
+    }
+
+    /// Render the current Stats report as a themed Wrapped PNG and save it to `dest`.
+    pub(crate) fn export_wrapped(
+        &mut self,
+        report: &crate::listening_stats::Report,
+        dest: std::path::PathBuf,
+    ) {
+        if !self.wrapped_exporting {
+            self.wrapped_exporting = true;
+            let data = crate::wrapped::CardData::from_report(report);
+            self.backend.export_wrapped(data, self.palette, dest);
         }
     }
 

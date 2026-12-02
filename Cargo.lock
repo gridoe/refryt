@@ -4917,6 +4917,7 @@ dependencies = [
  "skrifa",
  "socket2",
  "tao",
+ "tiny-skia",
  "tokio",
  "tracing",
  "tracing-subscriber",

@@ -84,6 +84,7 @@ pub mod video;
 pub mod webview_login;
 pub mod widgets;
 pub mod window_fullscreen;
+pub mod wrapped;
 
 use std::sync::Arc;
 
