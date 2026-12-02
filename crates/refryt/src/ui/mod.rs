@@ -427,8 +427,6 @@ pub(crate) enum RowAction {
     AddToQueue(Track),
     GoToAlbum(String),
     GoToArtist(String),
-    /// Open a song's listening stats page.
-    SongStats(String),
     /// Copy a song's link.
     CopyLink(String),
     Rate {
