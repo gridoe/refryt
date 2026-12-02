@@ -190,6 +190,10 @@ impl Play {
     /// what it has, and its listening time.
     pub fn apply(&mut self, details: &SongDetails) {
         if self.source == Source::App {
+            // Keep everything this app measured, only filling in a missing track length.
+            if self.duration.is_none() {
+                self.duration = details.duration;
+            }
             return;
         }
         self.title.clone_from(&details.title);

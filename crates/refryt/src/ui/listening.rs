@@ -18,7 +18,8 @@ const TOP_SHOWN: usize = 5;
 /// Below this two lists side by side would cut off too much of each row, so they stack.
 const TWO_COLUMNS_WIDTH: f32 = 680.0;
 const COLUMN_GAP: f32 = 24.0;
-const TILE_HEIGHT: f32 = 84.0;
+const TILE_HEIGHT: f32 = 76.0;
+const TILE_HEIGHT_WITH_SUB: f32 = 88.0;
 const TILE_GAP: f32 = 12.0;
 /// Below this a row of four tiles gets cramped, so they go two by two.
 const FOUR_TILES_WIDTH: f32 = 720.0;
@@ -274,7 +275,22 @@ pub(crate) fn history_gap_note(app: &mut App, ui: &mut egui::Ui) {
 pub(crate) struct Tile {
     pub label: &'static str,
     pub value: String,
+    pub sub: Option<String>,
     pub delta: Option<Delta>,
+}
+
+/// Format an integer count with thousand separators ("10,418").
+pub(crate) fn format_count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        let left = s.len() - i;
+        if i > 0 && left.is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn totals(app: &App, ui: &mut egui::Ui, report: &Report) {
@@ -284,7 +300,8 @@ fn totals(app: &App, ui: &mut egui::Ui, report: &Report) {
         &[
             Tile {
                 label: "Plays",
-                value: report.plays.to_string(),
+                value: format_count(report.plays),
+                sub: None,
                 delta: report.plays_delta,
             },
             Tile {
@@ -295,16 +312,19 @@ fn totals(app: &App, ui: &mut egui::Ui, report: &Report) {
                 } else {
                     listening_time(report.seconds)
                 },
+                sub: None,
                 delta: report.seconds_delta,
             },
             Tile {
                 label: "Songs",
-                value: report.songs.to_string(),
+                value: format_count(report.songs),
+                sub: None,
                 delta: report.songs_delta,
             },
             Tile {
                 label: "Artists",
-                value: report.artists.to_string(),
+                value: format_count(report.artists),
+                sub: None,
                 delta: report.artists_delta,
             },
         ],
@@ -316,7 +336,7 @@ fn streaks(app: &App, ui: &mut egui::Ui, report: &Report) {
         if n == 1 {
             "1 day".to_owned()
         } else {
-            format!("{n} days")
+            format!("{} days", format_count(u64::from(n)))
         }
     };
     tiles(
@@ -326,11 +346,13 @@ fn streaks(app: &App, ui: &mut egui::Ui, report: &Report) {
             Tile {
                 label: "Current streak",
                 value: days(report.current_streak),
+                sub: None,
                 delta: None,
             },
             Tile {
                 label: "Longest streak",
                 value: days(report.longest_streak),
+                sub: None,
                 delta: None,
             },
         ],
@@ -339,21 +361,37 @@ fn streaks(app: &App, ui: &mut egui::Ui, report: &Report) {
 
 /// A row of tiles, wrapping two by two where four would be cramped.
 pub(crate) fn tiles(ui: &mut egui::Ui, p: &theme::Palette, tiles: &[Tile]) {
+    tiles_with_columns(ui, p, tiles, tiles.len().max(1));
+}
+
+/// A balanced tile grid with at most `max_cols` columns (dropping to 2 when narrow).
+pub(crate) fn tiles_with_columns(
+    ui: &mut egui::Ui,
+    p: &theme::Palette,
+    tiles: &[Tile],
+    max_cols: usize,
+) {
     let width = ui.available_width();
     let columns = if width < FOUR_TILES_WIDTH {
-        tiles.len().min(2)
+        max_cols.min(2)
     } else {
-        tiles.len()
-    };
+        max_cols
+    }
+    .max(1);
     let tile_width = (width - TILE_GAP * (columns - 1) as f32) / columns as f32;
     for row in tiles.chunks(columns) {
-        let (rect, _) = ui.allocate_exact_size(vec2(width, TILE_HEIGHT), Sense::hover());
+        let row_height = if row.iter().any(|t| t.sub.is_some()) {
+            TILE_HEIGHT_WITH_SUB
+        } else {
+            TILE_HEIGHT
+        };
+        let (rect, _) = ui.allocate_exact_size(vec2(width, row_height), Sense::hover());
         for (i, tile) in row.iter().enumerate() {
             let left = rect.left() + i as f32 * (tile_width + TILE_GAP);
             paint_tile(
                 ui,
                 p,
-                Rect::from_min_size(pos2(left, rect.top()), vec2(tile_width, TILE_HEIGHT)),
+                Rect::from_min_size(pos2(left, rect.top()), vec2(tile_width, row_height)),
                 tile,
             );
         }
@@ -368,7 +406,7 @@ fn paint_tile(ui: &egui::Ui, p: &theme::Palette, rect: Rect, tile: &Tile) {
         CornerRadius::same(theme::radii().popup),
         widgets::group_fill(p),
     );
-    let inner = rect.shrink(16.0);
+    let inner = rect.shrink2(vec2(16.0, 14.0));
     painter.text(
         inner.left_top(),
         Align2::LEFT_TOP,
@@ -376,21 +414,37 @@ fn paint_tile(ui: &egui::Ui, p: &theme::Palette, rect: Rect, tile: &Tile) {
         theme::semibold(12.0),
         p.secondary,
     );
+    let value_top = inner.top() + 20.0;
+    let max_pt = if tile.sub.is_some() {
+        TILE_VALUE_PT - 2.0
+    } else {
+        TILE_VALUE_PT
+    };
     let size = widgets::fit_size(
         ui,
         &tile.value,
         inner.width(),
-        TILE_VALUE_PT,
+        max_pt,
         TILE_VALUE_MIN_PT,
         theme::bold,
     );
     painter.text(
-        inner.left_bottom(),
-        Align2::LEFT_BOTTOM,
+        pos2(inner.left(), value_top),
+        Align2::LEFT_TOP,
         &tile.value,
         theme::bold(size),
         p.text,
     );
+    if let Some(sub) = &tile.sub {
+        let shown_sub = widgets::truncate_to(ui, sub, theme::regular(12.0), inner.width());
+        painter.text(
+            pos2(inner.left(), value_top + 26.0),
+            Align2::LEFT_TOP,
+            shown_sub,
+            theme::regular(12.0),
+            p.secondary,
+        );
+    }
     let Some(delta) = tile.delta else {
         return;
     };
@@ -508,20 +562,31 @@ pub fn top_page(app: &mut App, ui: &mut egui::Ui, list: TopList) {
     });
 }
 
-/// Plays over time. A bar's date and count show on hovering it; the ends are labelled below.
+/// Plays over time inside a rounded card matching the tiles and calendar. A bar's date and count
+/// show on hovering it; the ends are labelled below.
 pub(crate) fn bar_chart(ui: &mut egui::Ui, p: &theme::Palette, bars: &[Bar]) {
     let width = ui.available_width();
+    let pad = 16.0;
     let label_height = 20.0;
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(width, CHART_HEIGHT + label_height), Sense::hover());
-    let plot = Rect::from_min_size(rect.min, vec2(width, CHART_HEIGHT));
+    let (card, response) = ui.allocate_exact_size(
+        vec2(width, pad * 2.0 + CHART_HEIGHT + label_height),
+        Sense::hover(),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(
+        card,
+        CornerRadius::same(theme::radii().popup),
+        widgets::group_fill(p),
+    );
+    let inner = card.shrink(pad);
+    let plot = Rect::from_min_size(inner.min, vec2(inner.width(), CHART_HEIGHT));
     let most = bars.iter().map(|b| b.plays).max().unwrap_or(0).max(1);
-    let slot = width / bars.len() as f32;
+    let slot = plot.width() / bars.len() as f32;
     let bar_width = (slot * 0.72).clamp(1.0, 40.0);
     let hovered = response
         .hover_pos()
-        .map(|at| (((at.x - rect.left()) / slot) as usize).min(bars.len() - 1));
-    let painter = ui.painter();
+        .filter(|at| plot.contains(*at))
+        .map(|at| (((at.x - plot.left()) / slot) as usize).min(bars.len() - 1));
     for (i, bar) in bars.iter().enumerate() {
         let x = plot.left() + slot * (i as f32 + 0.5);
         let height = if bar.plays == 0 {
@@ -648,10 +713,15 @@ fn calendar(ui: &mut egui::Ui, p: &theme::Palette, days: &[(NaiveDate, u32)]) {
         vec2(content_width.min(inner.width()), inner.height()),
     );
     let total: u64 = days.iter().map(|(_, plays)| u64::from(*plays)).sum();
+    let total_text = if total == 1 {
+        "1 play in the last year".to_owned()
+    } else {
+        format!("{} plays in the last year", format_count(total))
+    };
     painter.text(
         inner.left_top(),
         Align2::LEFT_TOP,
-        format!("{} in the last year", plays_label(total)),
+        total_text,
         theme::semibold(13.0),
         p.text,
     );

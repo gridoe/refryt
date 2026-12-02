@@ -1,5 +1,5 @@
 //! An artist's or a song's stats page: everything the play log says about them, opened from
-//! Stats' top lists or a song's "Your stats".
+//! Stats' top lists or an artist page's stats button.
 
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use egui::{pos2, vec2};
@@ -8,7 +8,7 @@ use crate::app::{App, Route};
 use crate::entity_stats::{EntityKey, EntityReport, Rank};
 use crate::listening_stats::{listening_time, plays_label};
 use crate::model::Track;
-use crate::ui::listening::{Tile, bar_chart, quiet_line, tiles};
+use crate::ui::listening::{Tile, bar_chart, format_count, tiles_with_columns};
 use crate::ui::{centered, failed, page_title, section};
 use crate::widgets;
 
@@ -42,18 +42,6 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
     crate::ui::page_scroll(app, "entity-stats").show(ui, |ui| {
         header(app, ui, &report);
         totals(app, ui, &report);
-        if let Some((track, at)) = &report.first_song {
-            quiet_line(
-                app,
-                ui,
-                &format!(
-                    "Your first song by {} was “{}”, on {}.",
-                    report.name,
-                    track.title,
-                    date(*at)
-                ),
-            );
-        }
         if !report.top_songs.is_empty() {
             section(ui, &app.palette, "Your top songs");
             ui.push_id("entity-top-songs", |ui| {
@@ -102,11 +90,6 @@ fn header(app: &mut App, ui: &mut egui::Ui, report: &EntityReport) {
     let artist = matches!(report.key, EntityKey::Artist(_));
     let queue = tracks(report);
     let playing = app.is_playing_any(&queue);
-    let meta = format!(
-        "{} · {}",
-        plays_label(report.plays),
-        time_text(report.seconds, report.seconds_estimated)
-    );
     let second = report.rank.map(|r| {
         format!(
             "Your #{} {}",
@@ -114,6 +97,19 @@ fn header(app: &mut App, ui: &mut egui::Ui, report: &EntityReport) {
             if artist { "artist" } else { "song" }
         )
     });
+    let meta = if !artist && let Some(rank_text) = &second {
+        format!(
+            "{rank_text} · {} · {}",
+            plays_label(report.plays),
+            time_text(report.seconds, report.seconds_estimated)
+        )
+    } else {
+        format!(
+            "{} · {}",
+            plays_label(report.plays),
+            time_text(report.seconds, report.seconds_estimated)
+        )
+    };
     let no_artists = [];
     let artists = report
         .track
@@ -199,61 +195,105 @@ fn header(app: &mut App, ui: &mut egui::Ui, report: &EntityReport) {
 
 fn totals(app: &App, ui: &mut egui::Ui, report: &EntityReport) {
     let p = app.palette;
-    let rank =
-        |r: Option<Rank>| r.map_or("–".to_owned(), |r| format!("#{} of {}", r.place, r.of));
-    tiles(
-        ui,
-        &p,
-        &[
+    let rank = |r: Option<Rank>| {
+        r.map_or("–".to_owned(), |r| {
+            format!("#{} of {}", format_count(r.place), format_count(r.of))
+        })
+    };
+    let best_day = report.best_day.map_or("–".to_owned(), |(day, plays)| {
+        format!("{} on {}", format_count(u64::from(plays)), short_date(day))
+    });
+    let first_date = report.first.map_or("–".to_owned(), date);
+
+    let grid = if matches!(report.key, EntityKey::Artist(_)) {
+        let first_song = report
+            .first_song
+            .as_ref()
+            .map(|(track, _)| track.title.clone());
+        [
             Tile {
                 label: "Plays",
-                value: report.plays.to_string(),
+                value: format_count(report.plays),
+                sub: None,
                 delta: None,
             },
             Tile {
                 label: "Listening time",
                 value: time_text(report.seconds, report.seconds_estimated),
+                sub: None,
+                delta: None,
+            },
+            Tile {
+                label: "Songs played",
+                value: format_count(report.songs),
+                sub: None,
+                delta: None,
+            },
+            Tile {
+                label: "Rank, 6 months",
+                value: rank(report.rank_recent),
+                sub: None,
+                delta: None,
+            },
+            Tile {
+                label: "Most in a day",
+                value: best_day,
+                sub: None,
                 delta: None,
             },
             Tile {
                 label: "First played",
-                value: report.first.map_or("–".to_owned(), date),
+                value: first_date,
+                sub: first_song,
+                delta: None,
+            },
+        ]
+    } else {
+        let last_sub = report
+            .last
+            .map(date)
+            .filter(|last| last != &first_date)
+            .map(|last| format!("Last: {last}"));
+        [
+            Tile {
+                label: "Plays",
+                value: format_count(report.plays),
+                sub: None,
                 delta: None,
             },
             Tile {
-                label: "Last played",
-                value: report.last.map_or("–".to_owned(), date),
+                label: "Listening time",
+                value: time_text(report.seconds, report.seconds_estimated),
+                sub: None,
                 delta: None,
             },
-        ],
-    );
-    let mut second = vec![
-        Tile {
-            label: "Rank, all time",
-            value: rank(report.rank),
-            delta: None,
-        },
-        Tile {
-            label: "Rank, 6 months",
-            value: rank(report.rank_recent),
-            delta: None,
-        },
-    ];
-    if matches!(report.key, EntityKey::Artist(_)) {
-        second.push(Tile {
-            label: "Songs played",
-            value: report.songs.to_string(),
-            delta: None,
-        });
-    }
-    second.push(Tile {
-        label: "Most in a day",
-        value: report.best_day.map_or("–".to_owned(), |(day, plays)| {
-            format!("{plays} on {}", short_date(day))
-        }),
-        delta: None,
-    });
-    tiles(ui, &p, &second);
+            Tile {
+                label: "Most in a day",
+                value: best_day,
+                sub: None,
+                delta: None,
+            },
+            Tile {
+                label: "Rank, all time",
+                value: rank(report.rank),
+                sub: None,
+                delta: None,
+            },
+            Tile {
+                label: "Rank, 6 months",
+                value: rank(report.rank_recent),
+                sub: None,
+                delta: None,
+            },
+            Tile {
+                label: "First played",
+                value: first_date,
+                sub: last_sub,
+                delta: None,
+            },
+        ]
+    };
+    tiles_with_columns(ui, &p, &grid, 3);
 }
 
 /// "5 h 12 min", with a "~" once part of it is an estimate.
