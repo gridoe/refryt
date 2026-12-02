@@ -539,16 +539,12 @@ pub fn paint_art_over(
     shape: ArtShape,
     shown: f32,
 ) {
-    let size = texture.size_vec2();
-    let scale = (rect.width() / size.x).min(rect.height() / size.y);
-    let fitted = Rect::from_center_size(rect.center(), size * scale);
+    let uv = cover_uv(rect.size(), texture.size_vec2());
     egui::Image::new(texture)
-        .corner_radius(match shape {
-            ArtShape::Circle => shape.radius(rect),
-            _ => inner_radius(shape.radius(rect), rect, fitted),
-        })
+        .uv(uv)
+        .corner_radius(shape.radius(rect))
         .tint(egui::Color32::WHITE.gamma_multiply(shown))
-        .paint_at(ui, fitted);
+        .paint_at(ui, rect);
 }
 
 /// [`paint_art`] with the image `shown` of the way in over its slot.
@@ -563,30 +559,45 @@ pub fn paint_art_faded(
     match texture {
         Some(tex) => {
             let radius = shape.radius(rect);
-            // The backing is the placeholder's own colour, never black: a light theme was
-            // growing a dark rim wherever the image did not quite reach the rect's edges.
+            // The backing is the placeholder's own colour, never black: while fading in over a
+            // light theme, the slot stays warm instead of flashing dark.
             ui.painter().add(egui::Shape::rect_filled(
                 rect,
                 radius,
                 palette.glass(palette.surface),
             ));
-            // Fit, never stretch: a crop that arrives at a different aspect than its slot
-            // letterboxes instead of squashing. A square cover in a square slot is unchanged.
-            let tex_size = tex.size_vec2();
-            let scale = (rect.width() / tex_size.x).min(rect.height() / tex_size.y);
-            let fitted = Rect::from_center_size(rect.center(), tex_size * scale);
-            // A circle crops its art to the circle either way; anything else rounds the image
-            // only where it actually reaches the slot's rounded corners.
-            let image_radius = match shape {
-                ArtShape::Circle => radius,
-                _ => inner_radius(radius, rect, fitted),
-            };
+            // Zoom to fill (centre-crop via UV) rather than letterboxing: a 16:9 still inside a
+            // square or circular slot fills its shape cleanly edge-to-edge, while a wide video
+            // slot (`ArtShape::Wide`) keeps the full 16:9 frame.
+            let uv = cover_uv(rect.size(), tex.size_vec2());
             egui::Image::new(tex)
-                .corner_radius(image_radius)
+                .uv(uv)
+                .corner_radius(radius)
                 .tint(egui::Color32::WHITE.gamma_multiply(shown))
-                .paint_at(ui, fitted);
+                .paint_at(ui, rect);
         }
         None => art_placeholder(ui, palette, rect, shape),
+    }
+}
+
+/// Centre-crop UV rectangle so a texture of `tex_size` fills `slot_size` without stretching or
+/// letterboxing.
+pub(crate) fn cover_uv(slot_size: egui::Vec2, tex_size: egui::Vec2) -> Rect {
+    if slot_size.x <= 0.0 || slot_size.y <= 0.0 || tex_size.x <= 0.0 || tex_size.y <= 0.0 {
+        return Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    }
+    let slot_aspect = slot_size.x / slot_size.y;
+    let tex_aspect = tex_size.x / tex_size.y;
+    if tex_aspect > slot_aspect {
+        let visible_u = slot_aspect / tex_aspect;
+        let margin = (1.0 - visible_u) * 0.5;
+        Rect::from_min_max(egui::pos2(margin, 0.0), egui::pos2(1.0 - margin, 1.0))
+    } else if tex_aspect < slot_aspect {
+        let visible_v = tex_aspect / slot_aspect;
+        let margin = (1.0 - visible_v) * 0.5;
+        Rect::from_min_max(egui::pos2(0.0, margin), egui::pos2(1.0, 1.0 - margin))
+    } else {
+        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
     }
 }
 
@@ -3214,7 +3225,7 @@ pub(crate) fn row_menu(
                 mui.close();
             }
 
-            // Block three: where it came from, your stats, and sending it on.
+            // Block three: where it came from, and sending it on.
             menu_divider(mui, palette);
             if let Some(id) = &t.album_id
                 && menu_item(mui, palette, Icon::Disc3, "Go to album", None).clicked()
@@ -5993,6 +6004,27 @@ mod tests {
             CornerRadius::same(9),
             "5pt in"
         );
+    }
+
+    #[test]
+    fn cover_uv_centre_crops_mismatched_aspect_ratios() {
+        let sq = cover_uv(vec2(40.0, 40.0), vec2(400.0, 400.0));
+        assert_eq!(
+            sq,
+            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+        );
+
+        // 16:9 still inside a square slot crops horizontally to the middle 9/16.
+        let wide_in_sq = cover_uv(vec2(40.0, 40.0), vec2(320.0, 180.0));
+        assert!((wide_in_sq.min.x - 0.21875).abs() < 1e-4);
+        assert!((wide_in_sq.max.x - 0.78125).abs() < 1e-4);
+        assert_eq!((wide_in_sq.min.y, wide_in_sq.max.y), (0.0, 1.0));
+
+        // Square cover inside a 16:9 wide slot crops vertically to the middle 9/16.
+        let sq_in_wide = cover_uv(vec2(160.0, 90.0), vec2(400.0, 400.0));
+        assert_eq!((sq_in_wide.min.x, sq_in_wide.max.x), (0.0, 1.0));
+        assert!((sq_in_wide.min.y - 0.21875).abs() < 1e-4);
+        assert!((sq_in_wide.max.y - 0.78125).abs() < 1e-4);
     }
 
     /// The repaint paints a mesh per corner, in the gutter colour — and nothing over a

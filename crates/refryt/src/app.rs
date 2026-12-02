@@ -6086,6 +6086,7 @@ impl App {
                 Event::EntityStatsLoaded { report, epoch }
                     if self.entity_requested.as_ref() == Some(&(report.key.clone(), epoch)) =>
                 {
+                    self.look_up_songs(&report.missing_details);
                     self.entity_report = Some(report);
                     self.entity_error = None;
                 }

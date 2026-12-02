@@ -78,6 +78,8 @@ pub struct EntityReport {
     pub first_song: Option<(Track, i64)>,
     /// Plays by month from the first one, or by year for a long history.
     pub bars: Vec<Bar>,
+    /// Songs shown on this page that still need YouTube details (duration, square cover, `wide`).
+    pub missing_details: Vec<String>,
 }
 
 struct Tally {
@@ -224,6 +226,32 @@ impl<Tz: TimeZone> Builder<Tz> {
         };
         let mut songs: Vec<Tally> = self.songs.into_values().collect();
         songs.sort_unstable_by(|a, b| b.plays.cmp(&a.plays).then(b.last.cmp(&a.last)));
+        let needs_details = |play: &Play| {
+            !play.local
+                && (play.source == play_log::Source::Takeout || play.duration.is_none())
+                && !self.details.contains_key(&play.video_id)
+        };
+        let mut missing_details: Vec<String> = match self.key {
+            EntityKey::Artist(_) => songs
+                .iter()
+                .take(ARTIST_TOP_SONGS)
+                .filter(|tally| needs_details(&tally.play))
+                .map(|tally| tally.play.video_id.clone())
+                .collect(),
+            EntityKey::Song(_) => songs
+                .first()
+                .filter(|tally| needs_details(&tally.play))
+                .map(|tally| tally.play.video_id.clone())
+                .into_iter()
+                .collect(),
+        };
+        if matches!(self.key, EntityKey::Artist(_))
+            && let Some((_, play)) = &self.first
+            && needs_details(play)
+            && !missing_details.contains(&play.video_id)
+        {
+            missing_details.push(play.video_id.clone());
+        }
         let art = songs
             .iter()
             .find_map(|t| t.play.thumbnail.as_deref())
@@ -282,6 +310,7 @@ impl<Tz: TimeZone> Builder<Tz> {
             top_songs,
             first_song,
             bars,
+            missing_details,
         }
     }
 }
@@ -445,5 +474,27 @@ mod tests {
         assert!(!r.seconds_estimated);
         let everywhere = report(EntityKey::artist("eve"), vec![elsewhere]);
         assert!(everywhere.seconds_estimated);
+    }
+
+    #[test]
+    fn artist_stats_asks_for_missing_takeout_and_durationless_details() {
+        let mut imported = play("imp", &["Eve"], at(3, 9));
+        imported.source = Source::Takeout;
+        let mut no_dur = play("nodur", &["Eve"], at(2, 9));
+        no_dur.duration = None;
+        let mut local = play("/music/a.flac", &["Eve"], at(1, 9));
+        local.local = true;
+        local.duration = None;
+        let mut known = play("ok", &["Eve"], at(1, 10));
+        known.duration = Some(200);
+
+        let r = report(
+            EntityKey::artist("eve"),
+            vec![imported, no_dur, local, known],
+        );
+        assert!(r.missing_details.contains(&"imp".to_owned()));
+        assert!(r.missing_details.contains(&"nodur".to_owned()));
+        assert!(!r.missing_details.contains(&"/music/a.flac".to_owned()));
+        assert!(!r.missing_details.contains(&"ok".to_owned()));
     }
 }
