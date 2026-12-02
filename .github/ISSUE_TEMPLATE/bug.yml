@@ -9,7 +9,7 @@ body:
       options:
         - Linux AppImage
         - Linux Flatpak
-        - Arch Linux AUR (refryt-bin)
+        - Arch Linux AUR (refryt-git)
         - Windows setup (.exe)
         - Windows MSI
         - Windows zip

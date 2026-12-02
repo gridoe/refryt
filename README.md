@@ -100,7 +100,7 @@ flatpak install --user https://gridoe.github.io/refryt/refryt.flatpakref
 
 **AppImage:** download `refryt-<version>-x86_64.AppImage`, make it executable with `chmod +x`, and you're ready to go. You can also install via an AppImage manager such as Gear Lever or Shelly. Either way, it updates itself in one click when a new release is out.
 
-**AUR:** on Arch, `yay -S refryt-bin` installs the AppImage, and `refryt-git` builds the latest code from source. Both are unofficial packages, kindly maintained by [9M2PJU](https://github.com/9M2PJU), and they may lag a little behind the latest release.
+**AUR:** on Arch, `yay -S refryt-git` builds the latest code directly from source (an unofficial package maintained by [9M2PJU](https://github.com/9M2PJU)).
 
 ### Windows
 
