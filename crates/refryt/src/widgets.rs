@@ -3228,10 +3228,6 @@ pub(crate) fn row_menu(
                 choice = Some(RowAction::GoToArtist(id.to_owned()));
                 mui.close();
             }
-            if menu_item(mui, palette, Icon::ChartColumn, "Your stats", None).clicked() {
-                choice = Some(RowAction::SongStats(t.video_id.clone()));
-                mui.close();
-            }
             // There is no real YouTube URL for a local track to copy.
             if t.local_path.is_none()
                 && menu_item(mui, palette, Icon::Link, "Copy link", None).clicked()

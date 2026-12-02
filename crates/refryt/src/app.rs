@@ -7523,7 +7523,6 @@ impl App {
             }
             RowAction::GoToAlbum(id) => self.navigate(Route::Album(id)),
             RowAction::GoToArtist(id) => self.navigate(Route::Artist(id)),
-            RowAction::SongStats(id) => self.navigate(Route::StatsSong(id)),
             RowAction::CopyLink(id) => {
                 self.backend.copy_text(crate::model::track_url(&id));
                 self.toast("Link copied");
