@@ -346,6 +346,30 @@ pub fn load(
         .context("mpv refused the stream URL")
 }
 
+/// Swap the loaded audio stream in place at mpv's live playback position (falling back to
+/// `fallback_pos` if mpv has already gone idle), preserving pause state. Used when a ranged
+/// stream is cut off mid-track and must move to a fallback client with a different container/itag.
+pub fn reload(
+    mpv: &Mpv,
+    url: &str,
+    volume: f64,
+    loudness_db: Option<f32>,
+    normalise: bool,
+    fallback_pos: Option<f64>,
+) -> Result<()> {
+    let live_pos = mpv
+        .get_property::<f64>("time-pos")
+        .ok()
+        .filter(|p| p.is_finite() && *p > 0.5);
+    let paused = mpv.get_property::<bool>("pause").unwrap_or(false);
+    let start_at = live_pos.or_else(|| fallback_pos.filter(|p| p.is_finite() && *p > 0.5));
+    load(mpv, url, volume, loudness_db, normalise, start_at)?;
+    if paused {
+        let _ = mpv.set_property("pause", true);
+    }
+    Ok(())
+}
+
 /// Apply a resume position as a per-file `start`, or clear it (`none`) for a fresh play.
 ///
 /// At load time mpv takes the position after the whole file is opened, which is the only point

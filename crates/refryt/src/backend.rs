@@ -520,6 +520,15 @@ pub enum Event {
         error: String,
         generation: u64,
     },
+    /// The stream proxy's upstream host refused ranges mid-playback even after refresh, so the
+    /// current stream cannot continue on the same file. `video_id` is the resolved id being
+    /// streamed; `generation` matches the play that opened it.
+    StreamCutoff {
+        video_id: String,
+        generation: u64,
+    },
+    /// A cut-off stream was swapped in place onto a fallback client; re-prefetch the next track.
+    StreamReloaded(u64),
     /// The cast receiver has something to say: a phone connected, or asked for something.
     Cast(crate::cast::CastEvent),
     /// The network the computer is on changed, or was looked at for the first time.
@@ -917,6 +926,9 @@ pub struct Backend {
     /// Bumped on every `play`, so a superseded track's scrobble task stops itself instead of
     /// beaconing a song mpv has already left.
     scrobble_generation: Arc<AtomicU64>,
+    /// The `(generation, resolved_video_id)` of the stream most recently handed to mpv, so a
+    /// proxy cutoff on a prefetched track does not reload the track currently playing.
+    current_stream: Arc<std::sync::Mutex<Option<(u64, String)>>>,
     /// Video id → downloaded file. `App` owns `downloads.json` and pushes the map here; the
     /// backend only reads it, to play a downloaded track from disk instead of resolving.
     downloads: Arc<std::sync::Mutex<std::collections::HashMap<String, std::path::PathBuf>>>,
@@ -971,9 +983,44 @@ impl Backend {
             let resolver = Arc::clone(&refreshing);
             Box::pin(async move { resolver.refresh(&id).await })
         });
+        let scrobble_generation = Arc::new(AtomicU64::new(0));
+        let current_stream: Arc<std::sync::Mutex<Option<(u64, String)>>> =
+            Arc::new(std::sync::Mutex::new(None));
         let proxy = refryt_resolve::StreamProxy::start(rt.handle(), stream_http, refresh)
             .inspect_err(|e| warn!(error = %format!("{e:#}"), "stream proxy did not start"))
             .ok();
+        if let Some(proxy) = &proxy {
+            let cutoff_resolver = Arc::clone(&resolver);
+            let cutoff_stream = Arc::clone(&current_stream);
+            let cutoff_gen = Arc::clone(&scrobble_generation);
+            let cutoff_tx = tx.clone();
+            let cutoff_ctx = ctx.clone();
+            proxy.on_cutoff(Arc::new(move |id, resolved_by| {
+                if resolved_by == refryt_resolve::VISIONOS_RESOLVER {
+                    cutoff_resolver.inner().note_visionos_cutoff();
+                    // Evict any cached/prefetched visionOS URLs so the reload and next tracks
+                    // resolve freshly through the fallback client.
+                    cutoff_resolver.clear();
+                }
+                let active = cutoff_stream
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.clone())
+                    .filter(|(g, cur)| {
+                        cur == id.as_str() && cutoff_gen.load(Ordering::SeqCst) == *g
+                    });
+                if let Some((generation, video_id)) = active {
+                    Self::emit(
+                        &cutoff_tx,
+                        &cutoff_ctx,
+                        Event::StreamCutoff {
+                            video_id,
+                            generation,
+                        },
+                    );
+                }
+            }));
+        }
         let video_resolver = VideoStreamCache::new(
             YtDlpResolver::new()
                 .with_program(yt_dlp_program())
@@ -994,7 +1041,8 @@ impl Backend {
             tx,
             rx,
             ctx,
-            scrobble_generation: Arc::new(AtomicU64::new(0)),
+            scrobble_generation,
+            current_stream,
             downloads: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             song_cache: Arc::new(crate::song_cache::SongCache::new()),
         })
@@ -2529,6 +2577,7 @@ impl Backend {
             Event::Resolving(track.clone(), generation),
         );
         let proxy = self.proxy.clone();
+        let current_stream = Arc::clone(&self.current_stream);
 
         self.rt.spawn(async move {
             // A downloaded track plays from disk without the resolver — offline, and without the
@@ -2665,6 +2714,9 @@ impl Backend {
                         return;
                     }
                     let url = playable_url(proxy.as_deref(), &id, &stream);
+                    if let Ok(mut guard) = current_stream.lock() {
+                        *guard = Some((generation, id.as_str().to_owned()));
+                    }
                     match player::load(
                         &mpv,
                         url.as_str(),
@@ -2696,6 +2748,75 @@ impl Backend {
             Self::emit(&tx, &ctx, event);
         });
         generation
+    }
+
+    /// Re-resolve a track whose ranged stream was cut off mid-playback and swap mpv onto the new
+    /// stream at its live position. Keeps the existing `generation`, so no duplicate play is
+    /// scrobbled or logged, and skips the swap if a newer track took over while resolving.
+    pub fn reload_stream(
+        &self,
+        video_id: String,
+        mpv: Arc<Mpv>,
+        volume: f64,
+        normalise: bool,
+        fallback_pos: Option<f64>,
+        generation: u64,
+    ) {
+        let resolver = Arc::clone(&self.resolver);
+        let http = self.http.clone();
+        let proxy = self.proxy.clone();
+        let scrobble_generation = Arc::clone(&self.scrobble_generation);
+        let song_cache = Arc::clone(&self.song_cache);
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+
+        self.rt.spawn(async move {
+            let Ok(id) = VideoId::new(video_id.clone()) else {
+                return;
+            };
+            match resolver.refresh(&id).await {
+                Ok(mut stream) => {
+                    song_cache.note_loudness(id.as_str(), stream.loudness_db);
+                    if !stream.needs_ranged
+                        && let Err(e) =
+                            refryt_resolve::probe_first_byte(&http, &mut stream.url).await
+                    {
+                        warn!(
+                            %video_id,
+                            error = %format!("{e:#}"),
+                            "stream host unreachable on cutoff reload; letting mpv try the URL anyway"
+                        );
+                    }
+                    if scrobble_generation.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
+                    let url = playable_url(proxy.as_deref(), &id, &stream);
+                    match player::reload(
+                        &mpv,
+                        url.as_str(),
+                        volume,
+                        stream.loudness_db,
+                        normalise,
+                        fallback_pos,
+                    ) {
+                        Ok(()) => {
+                            info!(
+                                %video_id,
+                                resolver = stream.resolved_by,
+                                itag = stream.itag,
+                                "reloaded cut-off stream on fallback client"
+                            );
+                            Self::emit(&tx, &ctx, Event::StreamReloaded(generation));
+                        }
+                        Err(e) => {
+                            warn!(%video_id, error = %format!("{e:#}"), "cutoff stream reload failed");
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(%video_id, error = %format!("{e:#}"), "cutoff fallback resolve failed");
+                }
+            }
+        });
     }
 
     /// Play a music video. Unlike `play`, mpv fetches the video itself through its yt-dlp hook —

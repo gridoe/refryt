@@ -24,6 +24,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
@@ -50,6 +51,11 @@ pub type Refresh =
 /// Told about each finished file: the video, where it is and its size.
 pub type Recorded = Arc<dyn Fn(VideoId, PathBuf, u64) + Send + Sync>;
 
+/// Called once when a ranged stream is cut off mid-playback (403/410 even after refresh, or a
+/// refresh that returned a different file/itag). Receives the video id and the `resolved_by`
+/// label of the stream that was cut off.
+pub type Cutoff = Arc<dyn Fn(VideoId, &'static str) + Send + Sync>;
+
 /// Where finished files go, and who hears about them.
 struct Recording {
     dir: PathBuf,
@@ -59,10 +65,16 @@ struct Recording {
 struct Entry {
     id: VideoId,
     url: Mutex<Url>,
+    user_agent: Mutex<&'static str>,
+    itag: u32,
+    resolved_by: &'static str,
     length: u64,
     mime: String,
     head: Mutex<Option<Arc<Vec<u8>>>>,
     record: Mutex<Option<Recorder>>,
+    /// Set once a range still returns 403/410 after refresh (or refresh changed streams). Later
+    /// reconnects on this entry immediately get 503 instead of looping refreshes.
+    abandoned: AtomicBool,
 }
 
 impl Entry {
@@ -174,6 +186,7 @@ pub struct StreamProxy {
     secret: String,
     http: reqwest::Client,
     refresh: Refresh,
+    cutoff: Mutex<Option<Cutoff>>,
     entries: Mutex<HashMap<String, Arc<Entry>>>,
     order: Mutex<VecDeque<String>>,
     recording: Mutex<Option<Arc<Recording>>>,
@@ -195,6 +208,7 @@ impl StreamProxy {
             secret: secret(),
             http,
             refresh,
+            cutoff: Mutex::new(None),
             entries: Mutex::new(HashMap::new()),
             order: Mutex::new(VecDeque::new()),
             recording: Mutex::new(None),
@@ -236,17 +250,31 @@ impl StreamProxy {
         }
     }
 
+    /// Register a callback invoked once when a stream is cut off mid-playback (403/410 even after
+    /// refresh, or refresh returning a different stream).
+    pub fn on_cutoff(&self, cb: Cutoff) {
+        *self.cutoff.lock().unwrap() = Some(cb);
+    }
+
     /// Register `stream` for `id` and return the URL mpv should load. Re-registering a video
-    /// keeps its prefetched head when the stream is the same length (the same file, re-resolved).
+    /// keeps its prefetched head when the stream is the same file (same length, itag and
+    /// resolver).
     pub fn url_for(&self, id: &VideoId, stream: &AudioStream) -> Result<Url> {
         let length = stream
             .content_length
             .context("a ranged stream needs a known length")?;
+        let ua = stream.user_agent.unwrap_or(GUEST_USER_AGENT);
         let key = id.as_str().to_owned();
         let mut entries = self.entries.lock().unwrap();
         match entries.get(&key) {
-            Some(entry) if entry.length == length => {
+            Some(entry)
+                if entry.length == length
+                    && entry.itag == stream.itag
+                    && entry.resolved_by == stream.resolved_by =>
+            {
                 *entry.url.lock().unwrap() = stream.url.clone();
+                *entry.user_agent.lock().unwrap() = ua;
+                entry.abandoned.store(false, Ordering::Release);
                 // Played again: keep it this time, if it wasn't kept the first time.
                 let mut slot = entry.record.lock().unwrap();
                 if slot.is_none()
@@ -271,10 +299,14 @@ impl StreamProxy {
                     Arc::new(Entry {
                         id: id.clone(),
                         url: Mutex::new(stream.url.clone()),
+                        user_agent: Mutex::new(ua),
+                        itag: stream.itag,
+                        resolved_by: stream.resolved_by,
                         length,
                         mime,
                         head: Mutex::new(None),
                         record: Mutex::new(record),
+                        abandoned: AtomicBool::new(false),
                     }),
                 );
             }
@@ -322,6 +354,14 @@ impl StreamProxy {
                 .await?;
             return Ok(());
         };
+        if entry.abandoned.load(Ordering::Acquire) {
+            socket
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+            return Ok(());
+        }
         let Some((start, end)) = span(request.range.as_deref(), entry.length) else {
             let header = format!(
                 "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -401,16 +441,38 @@ impl StreamProxy {
         start: u64,
         end: u64,
     ) -> tokio::task::JoinHandle<Result<Vec<u8>>> {
-        let (http, refresh, entry) = (
+        let (http, refresh, cutoff, entry) = (
             self.http.clone(),
             Arc::clone(&self.refresh),
+            self.cutoff.lock().unwrap().clone(),
             Arc::clone(entry),
         );
-        tokio::spawn(async move { fetch_range(&http, &refresh, &entry, start, end).await })
+        tokio::spawn(async move {
+            fetch_range(&http, &refresh, cutoff.as_ref(), &entry, start, end).await
+        })
     }
 
     async fn fetch(&self, entry: &Arc<Entry>, start: u64, end: u64) -> Result<Vec<u8>> {
-        fetch_range(&self.http, &self.refresh, entry, start, end).await
+        let cutoff = self.cutoff.lock().unwrap().clone();
+        fetch_range(
+            &self.http,
+            &self.refresh,
+            cutoff.as_ref(),
+            entry,
+            start,
+            end,
+        )
+        .await
+    }
+}
+
+/// Mark `entry` abandoned and notify the app once so it can reload on a fallback client while
+/// stopping mpv's curl reconnects from hammering refreshes.
+fn abandon(entry: &Entry, cutoff: Option<&Cutoff>) {
+    if !entry.abandoned.swap(true, Ordering::AcqRel)
+        && let Some(cb) = cutoff
+    {
+        cb(entry.id.clone(), entry.resolved_by);
     }
 }
 
@@ -422,6 +484,7 @@ impl StreamProxy {
 async fn fetch_range(
     http: &reqwest::Client,
     refresh: &Refresh,
+    cutoff: Option<&Cutoff>,
     entry: &Entry,
     start: u64,
     end: u64,
@@ -429,13 +492,13 @@ async fn fetch_range(
     // Bound each attempt through response headers, including DNS/TCP/TLS and pooled
     // connections. Leave body reads unbounded: a healthy 1 MiB range can take longer
     // than the deadline.
-    let get = |url: Url| async move {
+    let get = |url: Url, ua: &'static str| async move {
         Ok::<_, anyhow::Error>(
             tokio::time::timeout(
                 crate::STREAM_DEADLINE,
                 http.get(url)
                     .header("Range", format!("bytes={start}-{end}"))
-                    .header("User-Agent", GUEST_USER_AGENT)
+                    .header("User-Agent", ua)
                     .header("Accept-Encoding", "identity")
                     .send(),
             )
@@ -449,7 +512,8 @@ async fn fetch_range(
         )
     };
     let url = entry.url.lock().unwrap().clone();
-    let mut response = match get(url.clone()).await {
+    let ua = *entry.user_agent.lock().unwrap();
+    let mut response = match get(url.clone(), ua).await {
         Ok(response) => response,
         Err(e) => {
             // Transport failures and the header deadline try mirrors; HTTP refusals are
@@ -461,7 +525,7 @@ async fn fetch_range(
                 };
                 // A mirror that answers 5xx is no better than the dead node; 403/410 stay
                 // usable so the expiry path below still re-resolves.
-                if let Ok(answered) = get(mirrored.clone()).await
+                if let Ok(answered) = get(mirrored.clone(), ua).await
                     && (answered.status().is_success()
                         || matches!(answered.status().as_u16(), 403 | 410))
                 {
@@ -482,12 +546,42 @@ async fn fetch_range(
         }
     };
     if matches!(response.status().as_u16(), 403 | 410) {
+        if entry.abandoned.load(Ordering::Acquire) {
+            bail!("the stream was cut off by the host at bytes {start}-{end}");
+        }
         tracing::info!(id = %entry.id, status = %response.status(), "stream proxy: URL lapsed; resolving again");
         let fresh = refresh(entry.id.clone()).await?;
+        let same_stream = fresh.content_length == Some(entry.length)
+            && (entry.itag == 0 || fresh.itag == 0 || fresh.itag == entry.itag);
+        if !same_stream {
+            tracing::warn!(
+                id = %entry.id,
+                old_itag = entry.itag,
+                new_itag = fresh.itag,
+                "stream proxy: refresh returned a different stream; requesting reload"
+            );
+            abandon(entry, cutoff);
+            bail!(
+                "stream changed on refresh (itag {} -> {}); reloading",
+                entry.itag,
+                fresh.itag
+            );
+        }
+        let fresh_ua = fresh.user_agent.unwrap_or(GUEST_USER_AGENT);
         *entry.url.lock().unwrap() = fresh.url.clone();
-        response = get(fresh.url)
+        *entry.user_agent.lock().unwrap() = fresh_ua;
+        response = get(fresh.url, fresh_ua)
             .await
             .context("cannot reach the stream host")?;
+        if matches!(response.status().as_u16(), 403 | 410) {
+            tracing::warn!(
+                id = %entry.id,
+                status = %response.status(),
+                start,
+                "stream proxy: stream still refused after refresh; abandoning entry"
+            );
+            abandon(entry, cutoff);
+        }
     }
     let status = response.status();
     if !status.is_success() {
@@ -656,9 +750,10 @@ mod tests {
             duration: None,
             expires_at: None,
             loudness_db: None,
-            resolved_by: "guest",
+            resolved_by: crate::VISIONOS_RESOLVER,
             mime: Some("audio/webm".to_owned()),
             needs_ranged: true,
+            user_agent: Some(GUEST_USER_AGENT),
         }
     }
 
@@ -1118,5 +1213,136 @@ mod tests {
         .unwrap();
         let url = Url::parse(&format!("http://{}/nope/dQw4w9WgXcQ", proxy.addr)).unwrap();
         assert_eq!(get(&url, None).await.0, 404);
+    }
+
+    /// A host that serves bytes below `cutoff_at` and refuses everything from `cutoff_at` onward
+    /// with 403 — the exact failure signature of YouTube's visionOS ~1 MiB cutoff (#48).
+    async fn cutoff_host(data: Arc<Vec<u8>>, cutoff_at: u64) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let data = Arc::clone(&data);
+                tokio::spawn(async move {
+                    let request = read_request(&mut socket).await.unwrap();
+                    let (start, end) = span(request.range.as_deref(), data.len() as u64).unwrap();
+                    if start >= cutoff_at {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let body = &data[start as usize..=end as usize];
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                });
+            }
+        });
+        base
+    }
+
+    /// Regression for #48: when a visionOS stream 403s past 1 MiB even after refresh, the proxy
+    /// invokes `on_cutoff` once, marks the entry abandoned, and rejects later reconnects with 503
+    /// instead of looping refreshes 18 times.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_persistent_midstream_403_fires_cutoff_once_and_stops_refresh_loops() {
+        let body = data(1_500_000);
+        // Serve the first 64 KiB + 1 MiB, then refuse ranges starting at or past 1_114_112.
+        let base = cutoff_host(Arc::clone(&body), FIRST_RANGE + RANGE).await;
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let refresh_calls = Arc::clone(&refreshes);
+        let len = body.len();
+        let fresh_url = format!("{base}/refreshed");
+        let refresh: Refresh = Arc::new(move |_| {
+            refresh_calls.fetch_add(1, Ordering::SeqCst);
+            let u = fresh_url.clone();
+            Box::pin(async move { Ok(stream(&u, len)) })
+        });
+        let cutoffs: Arc<Mutex<Vec<(String, &'static str)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cutoffs = Arc::clone(&cutoffs);
+
+        let proxy = StreamProxy::start(
+            &tokio::runtime::Handle::current(),
+            reqwest::Client::new(),
+            refresh,
+        )
+        .unwrap();
+        proxy.on_cutoff(Arc::new(move |vid, by| {
+            seen_cutoffs
+                .lock()
+                .unwrap()
+                .push((vid.as_str().to_owned(), by));
+        }));
+        let url = proxy
+            .url_for(&id(), &stream(&format!("{base}/initial"), len))
+            .unwrap();
+
+        // First read hits 403 past 1 MiB, refreshes once, still gets 403, and cuts the response.
+        let resp = reqwest::Client::new()
+            .get(url.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let _ = resp.bytes().await;
+
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *cutoffs.lock().unwrap(),
+            vec![("dQw4w9WgXcQ".to_owned(), crate::VISIONOS_RESOLVER)]
+        );
+
+        // Subsequent reconnects from mpv immediately get 503 without calling refresh again.
+        let (status, _) = get(&url, Some("bytes=1114112-")).await;
+        assert_eq!(status, 503);
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+        assert_eq!(cutoffs.lock().unwrap().len(), 1);
+    }
+
+    /// If a refresh returns a different file (e.g. iOS Studio AAC itag 140 replacing visionOS Opus
+    /// itag 251), the proxy does not splice mismatched bytes into the open stream; it fires
+    /// `on_cutoff` so the app reloads cleanly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refresh_that_changes_itag_or_length_fires_cutoff_instead_of_splicing() {
+        let body = data(200_000);
+        let (base, _, _) = fake_host(Arc::clone(&body), 1).await;
+        let cutoffs = Arc::new(AtomicUsize::new(0));
+        let seen_cutoffs = Arc::clone(&cutoffs);
+        let fresh_url = format!("{base}/ios");
+        let refresh: Refresh = Arc::new(move |_| {
+            let mut s = stream(&fresh_url, 150_000);
+            s.itag = 140;
+            s.codec = crate::Codec::Aac;
+            s.mime = Some("audio/mp4".to_owned());
+            s.resolved_by = "guest:ios_producer";
+            Box::pin(async move { Ok(s) })
+        });
+        let proxy = StreamProxy::start(
+            &tokio::runtime::Handle::current(),
+            reqwest::Client::new(),
+            refresh,
+        )
+        .unwrap();
+        proxy.on_cutoff(Arc::new(move |_, _| {
+            seen_cutoffs.fetch_add(1, Ordering::SeqCst);
+        }));
+        let url = proxy
+            .url_for(&id(), &stream(&format!("{base}/visionos"), body.len()))
+            .unwrap();
+
+        let resp = reqwest::Client::new()
+            .get(url.clone())
+            .send()
+            .await
+            .unwrap();
+        let bytes = resp.bytes().await.unwrap_or_default();
+        assert!(bytes.is_empty(), "must not splice mismatched itag bytes");
+        assert_eq!(cutoffs.load(Ordering::SeqCst), 1);
+        assert_eq!(get(&url, None).await.0, 503);
     }
 }

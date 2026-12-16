@@ -142,6 +142,15 @@ impl ChainResolver {
         }
     }
 
+    /// Put the `VISIONOS` client in cooldown across both the guest resolver and yt-dlp's fast
+    /// path after the stream host refused a visionOS stream mid-playback.
+    pub fn note_visionos_cutoff(&self) {
+        if let Some(guest) = &self.guest {
+            guest.note_visionos_cutoff();
+        }
+        self.ytdlp.note_visionos_cutoff();
+    }
+
     /// The intended order, for when the native resolver is healthy again.
     #[cfg(feature = "native-resolver")]
     pub fn native_first(native: NativeResolver, ytdlp: YtDlpResolver) -> Self {
@@ -290,6 +299,7 @@ mod tests {
                 resolved_by: "stub",
                 mime: None,
                 needs_ranged: false,
+                user_agent: None,
             })
         }
     }

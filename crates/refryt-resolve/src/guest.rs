@@ -1,9 +1,12 @@
 //! The first resolver in the chain: YouTube's own `player` endpoint, asked as a guest.
 //!
-//! Borrowed from Sonora's `ytmusic-rs` (2026-09): as the VISIONOS client, `player` answers with
-//! direct stream URLs — no signature cipher, no `n` challenge, no PO token — so there is no
-//! JavaScript to run and nothing to spawn. One HTTPS round trip, ~0.4 s warm, against yt-dlp's
-//! ~8 s and ~380 MB (Python plus the Deno it starts for the player challenges).
+//! Borrowed from Sonora's `ytmusic-rs` (2026-09, updated 2026-12):
+//! - **`VISIONOS`** (client 101) answers with direct Opus/AAC stream URLs — no signature cipher,
+//!   no `n` challenge, no PO token — so there is no JavaScript to run and nothing to spawn.
+//! - **`IOS_PRODUCER`** (YouTube Studio iOS, client 92) also answers with direct, tokenless
+//!   stream URLs (128 kbps AAC) without JavaScript. Used when `VISIONOS` refuses a video (such
+//!   as "Made for kids") or after YouTube cuts a `VISIONOS` stream off mid-playback past the
+//!   first megabyte with `403 Forbidden`.
 //!
 //! YouTube's "Sign in to confirm you're not a bot" is tied to the *visitor* as much as to the
 //! address: the refusal itself carries a fresh `visitorData`, and asking again as that visitor
@@ -17,7 +20,7 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -25,13 +28,64 @@ use url::Url;
 
 use crate::{AudioStream, Codec, StreamResolver, VideoId, parse_expiry, score};
 
-const CLIENT_NAME: &str = "VISIONOS";
-const CLIENT_ID: &str = "101";
-const CLIENT_VERSION: &str = "1.02";
-/// Sent with the `player` request and, by the proxy, with every range of the stream itself.
+/// `AudioStream::resolved_by` label for the visionOS guest client.
+pub const VISIONOS_RESOLVER: &str = "guest:visionos";
+const IOS_PRODUCER_RESOLVER: &str = "guest:ios_producer";
+
+const VISIONOS_NAME: &str = "VISIONOS";
+const VISIONOS_ID: &str = "101";
+const VISIONOS_VERSION: &str = "1.02";
+/// Sent with the visionOS `player` request and, by the proxy, with every range of its stream.
 pub const GUEST_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) \
 AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+
+const IOS_PRODUCER_NAME: &str = "IOS_PRODUCER";
+const IOS_PRODUCER_ID: &str = "92";
+const IOS_PRODUCER_VERSION: &str = "0.147.945";
+/// Sent with the iOS Studio `player` request and, by the proxy, with every range of its stream.
+pub const IOS_PRODUCER_USER_AGENT: &str =
+    "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+
+/// How long `VISIONOS` is skipped after YouTube refuses a stream mid-playback (403 past 1 MiB).
+const VISIONOS_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+
 const API_BASE: &str = "https://www.youtube.com";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuestClient {
+    VisionOs,
+    IosProducer,
+}
+
+impl GuestClient {
+    fn id(self) -> &'static str {
+        match self {
+            Self::VisionOs => VISIONOS_ID,
+            Self::IosProducer => IOS_PRODUCER_ID,
+        }
+    }
+
+    fn version(self) -> &'static str {
+        match self {
+            Self::VisionOs => VISIONOS_VERSION,
+            Self::IosProducer => IOS_PRODUCER_VERSION,
+        }
+    }
+
+    fn user_agent(self) -> &'static str {
+        match self {
+            Self::VisionOs => GUEST_USER_AGENT,
+            Self::IosProducer => IOS_PRODUCER_USER_AGENT,
+        }
+    }
+
+    fn resolved_by(self) -> &'static str {
+        match self {
+            Self::VisionOs => VISIONOS_RESOLVER,
+            Self::IosProducer => IOS_PRODUCER_RESOLVER,
+        }
+    }
+}
 
 /// Which of the offered audio streams to take, mirroring the Audio Quality setting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -68,6 +122,8 @@ pub struct GuestResolver {
     visitor: Mutex<Option<String>>,
     visitor_file: Option<PathBuf>,
     quality: Mutex<GuestQuality>,
+    /// Until when `VISIONOS` is skipped in favour of `IOS_PRODUCER` after a mid-stream 403.
+    visionos_cooldown_until: Mutex<Option<Instant>>,
     /// Ask the stream for its first byte before handing it on; see [`crate::probe_first_byte`].
     probe: bool,
 }
@@ -82,6 +138,7 @@ impl GuestResolver {
             visitor: Mutex::new(None),
             visitor_file: None,
             quality: Mutex::new(GuestQuality::default()),
+            visionos_cooldown_until: Mutex::new(None),
             probe: true,
         }
     }
@@ -113,6 +170,42 @@ impl GuestResolver {
         }
     }
 
+    /// Put `VISIONOS` in cooldown for [`VISIONOS_COOLDOWN`] and drop any saved visitor token so
+    /// subsequent resolves go straight to `IOS_PRODUCER` and later `VISIONOS` tries start fresh.
+    pub fn note_visionos_cutoff(&self) {
+        let already_in_cooldown = self.visionos_in_cooldown();
+        if let Ok(mut until) = self.visionos_cooldown_until.lock() {
+            *until = Some(Instant::now() + VISIONOS_COOLDOWN);
+        }
+        if let Ok(mut held) = self.visitor.lock() {
+            *held = None;
+        }
+        if let Some(path) = &self.visitor_file {
+            let _ = std::fs::remove_file(path);
+        }
+        if !already_in_cooldown {
+            tracing::warn!(
+                minutes = VISIONOS_COOLDOWN.as_secs() / 60,
+                "guest: visionOS stream refused mid-playback; falling back to iOS Studio"
+            );
+        }
+    }
+
+    fn visionos_in_cooldown(&self) -> bool {
+        let Ok(mut until) = self.visionos_cooldown_until.lock() else {
+            return false;
+        };
+        match *until {
+            Some(at) if Instant::now() < at => true,
+            Some(_) => {
+                *until = None;
+                tracing::info!("guest: visionOS cooldown elapsed; trying visionOS again");
+                false
+            }
+            None => false,
+        }
+    }
+
     fn visitor(&self) -> Option<String> {
         self.visitor.lock().ok()?.clone()
     }
@@ -128,7 +221,12 @@ impl GuestResolver {
         }
     }
 
-    async fn player(&self, id: &VideoId, visitor: Option<&str>) -> Result<Value> {
+    async fn player(
+        &self,
+        id: &VideoId,
+        client: GuestClient,
+        visitor: Option<&str>,
+    ) -> Result<Value> {
         let mut request = self
             .http
             .post(format!(
@@ -137,11 +235,11 @@ impl GuestResolver {
             ))
             .header("Content-Type", "application/json")
             .header("Origin", "https://www.youtube.com")
-            .header("User-Agent", GUEST_USER_AGENT)
-            .header("X-Youtube-Client-Name", CLIENT_ID)
-            .header("X-Youtube-Client-Version", CLIENT_VERSION)
+            .header("User-Agent", client.user_agent())
+            .header("X-Youtube-Client-Name", client.id())
+            .header("X-Youtube-Client-Version", client.version())
             .timeout(Duration::from_secs(15))
-            .body(player_body(id.as_str(), visitor).to_string());
+            .body(player_body(id.as_str(), client, visitor).to_string());
         if let Some(visitor) = visitor {
             request = request.header("X-Goog-Visitor-Id", visitor);
         }
@@ -156,17 +254,10 @@ impl GuestResolver {
             .context("the guest player response was cut short")?;
         serde_json::from_slice(&body).context("the guest player response is not JSON")
     }
-}
 
-#[async_trait::async_trait]
-impl StreamResolver for GuestResolver {
-    fn name(&self) -> &'static str {
-        "guest"
-    }
-
-    async fn resolve(&self, id: &VideoId) -> Result<AudioStream> {
+    async fn resolve_via(&self, id: &VideoId, client: GuestClient) -> Result<AudioStream> {
         let held = self.visitor();
-        let mut response = self.player(id, held.as_deref()).await?;
+        let mut response = self.player(id, client, held.as_deref()).await?;
         if status(&response).0 == "LOGIN_REQUIRED"
             && let Some(issued) = response
                 .pointer("/responseContext/visitorData")
@@ -174,7 +265,7 @@ impl StreamResolver for GuestResolver {
                 .filter(|issued| Some(*issued) != held.as_deref())
                 .map(str::to_owned)
         {
-            let retried = self.player(id, Some(&issued)).await?;
+            let retried = self.player(id, client, Some(&issued)).await?;
             // Kept only when it worked: an age gate also answers LOGIN_REQUIRED, and no visitor
             // fixes that, so a good visitor must not be traded away for it.
             if status(&retried).0 == "OK" {
@@ -193,17 +284,17 @@ impl StreamResolver for GuestResolver {
             );
         }
         let quality = self.quality.lock().map(|q| *q).unwrap_or_default();
-        let mut stream =
-            pick(&response, quality).with_context(|| format!("no direct audio stream for {id}"))?;
+        let mut stream = pick(&response, quality, client)
+            .with_context(|| format!("no direct audio stream for {id}"))?;
         if self.probe {
             // The media server now and then hands out a URL its own host will not serve, or
             // on a node this machine cannot reach; found here, the chain still falls through
-            // to yt-dlp, where found in mpv the song would simply fail. A dead node is
-            // healed in place by the mirror failover inside the probe — not a resolver
-            // failure, so the breaker must not hear of it when a mirror answers. The
+            // to the next client or yt-dlp, where found in mpv the song would simply fail. A
+            // dead node is healed in place by the mirror failover inside the probe — not a
+            // resolver failure, so the breaker must not hear of it when a mirror answers. The
             // connection the probe opens is the one the proxy's first range then reuses, as
             // for the `player` request.
-            crate::probe_first_byte(&self.http, &mut stream.url)
+            crate::probe_first_byte_with_ua(&self.http, &mut stream.url, client.user_agent())
                 .await
                 .with_context(|| format!("guest stream for {id}"))?;
         }
@@ -211,20 +302,66 @@ impl StreamResolver for GuestResolver {
     }
 }
 
-/// The request body: the video and the VISIONOS context, as Sonora's `context.rs` sends it.
-fn player_body(video_id: &str, visitor: Option<&str>) -> Value {
-    let mut client = json!({
-        "hl": "en",
-        "gl": "US",
-        "clientName": CLIENT_NAME,
-        "clientVersion": CLIENT_VERSION,
-        "userAgent": GUEST_USER_AGENT,
-        "deviceMake": "Apple",
-        "deviceModel": "RealityDevice17,1",
-        "osName": "visionOS",
-        "osVersion": "26.5.23O471",
-        "utcOffsetMinutes": 0,
-    });
+#[async_trait::async_trait]
+impl StreamResolver for GuestResolver {
+    fn name(&self) -> &'static str {
+        "guest"
+    }
+
+    async fn resolve(&self, id: &VideoId) -> Result<AudioStream> {
+        if self.visionos_in_cooldown() {
+            return self.resolve_via(id, GuestClient::IosProducer).await;
+        }
+        match self.resolve_via(id, GuestClient::VisionOs).await {
+            Ok(stream) => Ok(stream),
+            // Premium-only tracks cannot be played by any guest client; let the chain jump
+            // straight to signed-in yt-dlp without paying a second anonymous round trip.
+            Err(e) if crate::is_premium_gate(&e) => Err(e),
+            Err(vision_err) => {
+                tracing::debug!(
+                    %id,
+                    error = %format!("{vision_err:#}"),
+                    "guest: visionOS failed; trying iOS Studio"
+                );
+                self.resolve_via(id, GuestClient::IosProducer)
+                    .await
+                    .map_err(|ios_err| {
+                        anyhow::anyhow!("visionOS: {vision_err:#}; iOS Studio: {ios_err:#}")
+                    })
+            }
+        }
+    }
+}
+
+/// The request body: the video and the client context, as Sonora's `context.rs` and `yt-dlp`
+/// send them.
+fn player_body(video_id: &str, client_kind: GuestClient, visitor: Option<&str>) -> Value {
+    let mut client = match client_kind {
+        GuestClient::VisionOs => json!({
+            "hl": "en",
+            "gl": "US",
+            "clientName": VISIONOS_NAME,
+            "clientVersion": VISIONOS_VERSION,
+            "userAgent": GUEST_USER_AGENT,
+            "deviceMake": "Apple",
+            "deviceModel": "RealityDevice17,1",
+            "osName": "visionOS",
+            "osVersion": "26.5.23O471",
+            "utcOffsetMinutes": 0,
+        }),
+        GuestClient::IosProducer => json!({
+            "hl": "en",
+            "gl": "US",
+            "clientName": IOS_PRODUCER_NAME,
+            "clientVersion": IOS_PRODUCER_VERSION,
+            "userAgent": IOS_PRODUCER_USER_AGENT,
+            "deviceMake": "Apple",
+            "deviceModel": "iPhone16,2",
+            "osName": "iPhone",
+            "osVersion": "18.3.2.22D82",
+            "utcOffsetMinutes": 0,
+        }),
+    };
     if let Some(visitor) = visitor {
         client["visitorData"] = json!(visitor);
     }
@@ -262,7 +399,7 @@ struct Offer {
     stream: AudioStream,
 }
 
-fn offers(response: &Value) -> Vec<Offer> {
+fn offers(response: &Value, client: GuestClient) -> Vec<Offer> {
     let loudness_db = loudness_above_target(response);
     let Some(formats) = response
         .pointer("/streamingData/adaptiveFormats")
@@ -297,8 +434,9 @@ fn offers(response: &Value) -> Vec<Offer> {
                     loudness_db,
                     mime: Some(mime.split(';').next().unwrap_or(mime).trim().to_owned()),
                     needs_ranged: true,
+                    user_agent: Some(client.user_agent()),
                     url,
-                    resolved_by: "guest",
+                    resolved_by: client.resolved_by(),
                 },
             })
         })
@@ -316,8 +454,8 @@ fn loudness_above_target(response: &Value) -> Option<f32> {
     Some(db as f32)
 }
 
-fn pick(response: &Value, quality: GuestQuality) -> Option<AudioStream> {
-    let offers = offers(response);
+fn pick(response: &Value, quality: GuestQuality, client: GuestClient) -> Option<AudioStream> {
+    let offers = offers(response, client);
     let best = |candidates: &mut dyn Iterator<Item = &Offer>| {
         candidates
             .max_by_key(|o| score(o.stream.codec, o.stream.bitrate_kbps))
@@ -383,7 +521,7 @@ mod tests {
 
     #[test]
     fn picks_the_best_direct_opus_and_carries_what_the_player_needs() {
-        let s = pick(&response(), GuestQuality::Best).unwrap();
+        let s = pick(&response(), GuestQuality::Best, GuestClient::VisionOs).unwrap();
         assert_eq!(s.itag, 251, "the ciphered 400 kbps stream is not reachable");
         assert_eq!(s.codec, Codec::Opus);
         assert_eq!(s.content_length, Some(2_900_000));
@@ -402,16 +540,29 @@ mod tests {
         );
         assert_eq!(s.mime.as_deref(), Some("audio/webm"));
         assert!(s.needs_ranged);
+        assert_eq!(s.user_agent, Some(GUEST_USER_AGENT));
+        assert_eq!(s.resolved_by, VISIONOS_RESOLVER);
         assert!(s.expires_at.is_some());
     }
 
     #[test]
     fn quality_follows_the_setting() {
         assert_eq!(
-            pick(&response(), GuestQuality::AtMost(128)).unwrap().itag,
+            pick(
+                &response(),
+                GuestQuality::AtMost(128),
+                GuestClient::VisionOs
+            )
+            .unwrap()
+            .itag,
             250
         );
-        assert_eq!(pick(&response(), GuestQuality::Smallest).unwrap().itag, 250);
+        assert_eq!(
+            pick(&response(), GuestQuality::Smallest, GuestClient::VisionOs)
+                .unwrap()
+                .itag,
+            250
+        );
         assert_eq!(
             GuestQuality::from_ytdlp_format("bestaudio[acodec=opus]/bestaudio"),
             GuestQuality::Best
@@ -427,16 +578,23 @@ mod tests {
     }
 
     #[test]
-    fn the_body_is_the_visionos_context_with_the_visitor() {
-        let body = player_body("dQw4w9WgXcQ", Some("CgtWSVM"));
+    fn the_body_carries_the_client_context_and_visitor() {
+        let body = player_body("dQw4w9WgXcQ", GuestClient::VisionOs, Some("CgtWSVM"));
         assert_eq!(body["videoId"], "dQw4w9WgXcQ");
         assert_eq!(body["context"]["client"]["clientName"], "VISIONOS");
         assert_eq!(body["context"]["client"]["clientVersion"], "1.02");
         assert_eq!(body["context"]["client"]["visitorData"], "CgtWSVM");
         assert!(
-            player_body("dQw4w9WgXcQ", None)["context"]["client"]
+            player_body("dQw4w9WgXcQ", GuestClient::VisionOs, None)["context"]["client"]
                 .get("visitorData")
                 .is_none()
+        );
+        let ios = player_body("dQw4w9WgXcQ", GuestClient::IosProducer, None);
+        assert_eq!(ios["context"]["client"]["clientName"], "IOS_PRODUCER");
+        assert_eq!(ios["context"]["client"]["clientVersion"], "0.147.945");
+        assert_eq!(
+            ios["context"]["client"]["userAgent"],
+            IOS_PRODUCER_USER_AGENT
         );
     }
 
@@ -546,7 +704,17 @@ mod tests {
                         f["url"] = json!(url.replace("https://rr1.googlevideo.com", base));
                     }
                 }
-                vec![(200, answer), (code, json!({}))]
+                if plays {
+                    vec![(200, answer), (code, json!({}))]
+                } else {
+                    // Both visionOS and iOS Studio fail their first-byte probes.
+                    vec![
+                        (200, answer.clone()),
+                        (code, json!({})),
+                        (200, answer),
+                        (code, json!({})),
+                    ]
+                }
             })
             .await;
             let mut guest = GuestResolver::new(reqwest::Client::new()).with_base(&base);
@@ -563,13 +731,82 @@ mod tests {
         }
     }
 
+    /// When visionOS fails (e.g. a refused probe or a Made-for-kids refusal), GuestResolver falls
+    /// back to IOS_PRODUCER and tags the stream with its own User-Agent.
+    #[tokio::test]
+    async fn falls_back_to_ios_producer_when_visionos_fails() {
+        let refused = json!({ "playabilityStatus": { "status": "UNPLAYABLE", "reason": "Blocked on visionOS" } });
+        let ios_answer = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": { "adaptiveFormats": [{
+                "itag": 140,
+                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                "bitrate": 131081,
+                "contentLength": "3445377",
+                "approxDurationMs": "212749",
+                "url": "https://rr1.googlevideo.com/videoplayback?itag=140&expire=4102444800",
+            }]}
+        });
+        let (base, seen) = fake_youtube(vec![refused, ios_answer]).await;
+        let guest = GuestResolver::new(reqwest::Client::new()).with_base(&base);
+        let stream = guest
+            .resolve(&VideoId::new("dQw4w9WgXcQ").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(stream.itag, 140);
+        assert_eq!(stream.resolved_by, IOS_PRODUCER_RESOLVER);
+        assert_eq!(stream.user_agent, Some(IOS_PRODUCER_USER_AGENT));
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].contains("\"VISIONOS\""));
+        assert!(requests[1].contains("\"IOS_PRODUCER\""));
+    }
+
+    /// After a mid-stream 403 cutoff, visionOS is skipped during cooldown and the persisted
+    /// visitor file is removed so it cannot poison future requests.
+    #[tokio::test]
+    async fn visionos_cooldown_skips_visionos_and_clears_saved_visitor() {
+        let ios_answer = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": { "adaptiveFormats": [{
+                "itag": 140,
+                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                "bitrate": 131081,
+                "contentLength": "3445377",
+                "approxDurationMs": "212749",
+                "url": "https://rr1.googlevideo.com/videoplayback?itag=140&expire=4102444800",
+            }]}
+        });
+        let (base, seen) = fake_youtube(vec![ios_answer]).await;
+        let file =
+            std::env::temp_dir().join(format!("refryt-visitor-cutoff-{}", std::process::id()));
+        std::fs::write(&file, "STALE_VISITOR").unwrap();
+        let guest = GuestResolver::new(reqwest::Client::new())
+            .with_base(&base)
+            .with_visitor_file(file.clone());
+        assert_eq!(guest.visitor().as_deref(), Some("STALE_VISITOR"));
+
+        guest.note_visionos_cutoff();
+        assert!(guest.visitor().is_none());
+        assert!(!file.exists(), "saved visitor file should be removed");
+
+        let stream = guest
+            .resolve(&VideoId::new("dQw4w9WgXcQ").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(stream.resolved_by, IOS_PRODUCER_RESOLVER);
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "must skip visionOS during cooldown");
+        assert!(requests[0].contains("\"IOS_PRODUCER\""));
+    }
+
     /// Anything but OK is an error the chain can fall through on, worded so a gate stays the
     /// video's problem.
     #[tokio::test]
     async fn an_unplayable_answer_is_an_error() {
         let gone =
             json!({ "playabilityStatus": { "status": "ERROR", "reason": "Video unavailable" } });
-        let (base, _) = fake_youtube(vec![gone]).await;
+        let (base, _) = fake_youtube(vec![gone.clone(), gone]).await;
         let guest = GuestResolver::new(reqwest::Client::new()).with_base(&base);
         let err = guest
             .resolve(&VideoId::new("dQw4w9WgXcQ").unwrap())

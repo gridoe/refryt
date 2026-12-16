@@ -21,10 +21,12 @@ mod ytdlp;
 
 pub use cache::{StreamCache, VideoStreamCache};
 pub use chain::ChainResolver;
-pub use guest::{GUEST_USER_AGENT, GuestQuality, GuestResolver};
+pub use guest::{
+    GUEST_USER_AGENT, GuestQuality, GuestResolver, IOS_PRODUCER_USER_AGENT, VISIONOS_RESOLVER,
+};
 #[cfg(feature = "native-resolver")]
 pub use native::{NativeConfig, NativeResolver};
-pub use proxy::{Recorded, Refresh, StreamProxy};
+pub use proxy::{Cutoff, Recorded, Refresh, StreamProxy};
 pub use ytdlp::{
     CookieFile, SessionCookie, VIDEO_FORMAT, YtDlpResolver, is_premium_gate, is_sign_in_gate,
     ytdlp_permit,
@@ -116,6 +118,8 @@ pub struct AudioStream {
     pub mime: Option<String>,
     /// Throttled unless fetched in ranges: play it through [`StreamProxy`], not by URL.
     pub needs_ranged: bool,
+    /// User-Agent expected by the stream host for this client; `None` uses [`GUEST_USER_AGENT`].
+    pub user_agent: Option<&'static str>,
 }
 
 impl AudioStream {
@@ -315,10 +319,18 @@ pub(crate) const STREAM_DEADLINE: Duration = Duration::from_secs(6);
 /// A host that *answers* is another matter — a 403 or 410 is the URL expiring, which no
 /// node fixes — so an HTTP status is an error, never a failover.
 pub async fn probe_first_byte(http: &reqwest::Client, url: &mut Url) -> Result<()> {
+    probe_first_byte_with_ua(http, url, guest::GUEST_USER_AGENT).await
+}
+
+pub(crate) async fn probe_first_byte_with_ua(
+    http: &reqwest::Client,
+    url: &mut Url,
+    user_agent: &str,
+) -> Result<()> {
     let get = |url: &Url| {
         http.get(url.as_str())
             .header("Range", "bytes=0-0")
-            .header("User-Agent", guest::GUEST_USER_AGENT)
+            .header("User-Agent", user_agent)
             // Short, so a dead node costs seconds: the mirrors are tried while the caller
             // is still waiting for a URL worth playing.
             .timeout(STREAM_DEADLINE)
@@ -636,6 +648,7 @@ mod tests {
             resolved_by: "test",
             mime: None,
             needs_ranged: false,
+            user_agent: None,
         };
         assert!(s.is_fresh(Duration::from_secs(600)));
     }
@@ -654,6 +667,7 @@ mod tests {
             resolved_by: "test",
             mime: None,
             needs_ranged: false,
+            user_agent: None,
         };
         // Expires in 5 minutes; with a 10 minute margin it is already stale.
         assert!(!s.is_fresh(Duration::from_secs(600)));

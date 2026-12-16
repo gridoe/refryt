@@ -135,6 +135,7 @@ impl StreamResolver for NativeResolver {
             resolved_by: "native",
             mime: None,
             needs_ranged: false,
+            user_agent: None,
         })
     }
 }

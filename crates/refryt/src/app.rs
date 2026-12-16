@@ -1775,6 +1775,9 @@ pub struct App {
     /// been superseded (Next/Previous, another queue row, the video toggle, all firing again
     /// before the first one's yt-dlp resolve finished) and must not overwrite `now`.
     play_generation: u64,
+    /// The `play_generation` that has already triggered a mid-stream cutoff reload, capping
+    /// recovery to one swap per play so an outage cannot loop reloads.
+    cutoff_reloaded_gen: Option<u64>,
     /// Whether the most recent start went through `Backend::play_video` rather than `play`.
     /// `PlaybackFailed` uses it to fall back to the song's audio instead of leaving the video
     /// view over a frozen frame when the video path is the one that broke.
@@ -2344,6 +2347,7 @@ impl App {
             playback_started: false,
             stall: StallGuard::default(),
             play_generation: 0,
+            cutoff_reloaded_gen: None,
             play_is_video: false,
             radio: None,
             repeat: RepeatMode::Off,
@@ -6405,6 +6409,38 @@ impl App {
                     }
                 }
                 Event::Playing(..) => {}
+                Event::StreamCutoff {
+                    video_id,
+                    generation,
+                } if generation == self.play_generation
+                    && self.cutoff_reloaded_gen != Some(generation)
+                    && self.playback_started
+                    && !self.now.resolving
+                    && !self.video_open =>
+                {
+                    if let Some(player) = self.player.as_mut()
+                        && let Some(handle) = player.handle()
+                    {
+                        self.cutoff_reloaded_gen = Some(generation);
+                        let volume = if self.muted { 0.0 } else { self.last_volume };
+                        let fallback_pos = Some(self.player_state.position);
+                        self.backend.reload_stream(
+                            video_id,
+                            handle,
+                            volume,
+                            self.settings.normalise_volume,
+                            fallback_pos,
+                            generation,
+                        );
+                    }
+                }
+                Event::StreamCutoff { .. } => {}
+                Event::StreamReloaded(generation) if generation == self.play_generation => {
+                    // Warm the next track on the fallback client now that the visionOS cache was
+                    // cleared.
+                    self.prefetch_next();
+                }
+                Event::StreamReloaded(..) => {}
                 Event::Cast(event) => self.on_cast_event(event),
                 Event::Network(network) => self.on_network(network),
                 // A mix card's own play (`play_playlist`), seeded with the mix's id: only the
