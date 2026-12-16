@@ -230,6 +230,7 @@ mod tests {
                 resolved_by: "counting",
                 mime: None,
                 needs_ranged: false,
+                user_agent: None,
             })
         }
     }

@@ -151,6 +151,9 @@ const FAST_ARGS: [&str; 2] = [
     "youtube:player_client=visionos;skip=hls,dash",
 ];
 
+/// Until when `VISIONOS` is skipped after the stream host refuses its ranges mid-playback.
+const VISIONOS_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+
 pub struct YtDlpResolver {
     program: String,
     /// Extra arguments, e.g. a PO token provider or a cookies file.
@@ -163,6 +166,8 @@ pub struct YtDlpResolver {
     session: Option<SessionCookie>,
     /// Until when YouTube is taken to be refusing anonymous clients; see [`GATE_MEMORY`].
     gated_until: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Until when [`FAST_ARGS`] (`player_client=visionos`) is skipped after a mid-stream 403.
+    visionos_until: std::sync::Mutex<Option<std::time::Instant>>,
     /// Songs an earlier resolver already found Premium-only, each taken once by the next resolve:
     /// asking anonymously again would only repeat the refusal, at the cost of a whole run.
     premium_hint: std::sync::Mutex<std::collections::HashSet<VideoId>>,
@@ -177,7 +182,30 @@ impl YtDlpResolver {
             timeout: Duration::from_secs(30),
             session: None,
             gated_until: std::sync::Mutex::new(None),
+            visionos_until: std::sync::Mutex::new(None),
             premium_hint: std::sync::Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    /// Skip [`FAST_ARGS`] (`player_client=visionos`) for [`VISIONOS_COOLDOWN`] after YouTube
+    /// cuts a visionOS stream off mid-track.
+    pub fn note_visionos_cutoff(&self) {
+        if let Ok(mut until) = self.visionos_until.lock() {
+            *until = Some(std::time::Instant::now() + VISIONOS_COOLDOWN);
+        }
+    }
+
+    fn visionos_disabled(&self) -> bool {
+        let Ok(mut until) = self.visionos_until.lock() else {
+            return false;
+        };
+        match *until {
+            Some(at) if std::time::Instant::now() < at => true,
+            Some(_) => {
+                *until = None;
+                false
+            }
+            None => false,
         }
     }
 
@@ -424,7 +452,9 @@ impl StreamResolver for YtDlpResolver {
             .lock()
             .map(|f| f.clone())
             .unwrap_or_else(|_| DEFAULT_FORMAT.to_owned());
-        let parsed = self.run_gated(id, &format, true).await?;
+        let parsed = self
+            .run_gated(id, &format, !self.visionos_disabled())
+            .await?;
 
         if parsed.url.is_empty() {
             bail!("yt-dlp returned no URL for {id}");
@@ -457,6 +487,7 @@ impl StreamResolver for YtDlpResolver {
             resolved_by: "yt-dlp",
             mime: None,
             needs_ranged: false,
+            user_agent: None,
         })
     }
 }
@@ -866,5 +897,29 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(is_premium_gate(&error));
         assert!(!ran);
+    }
+
+    /// After a visionOS mid-stream cutoff, yt-dlp skips its fast visionOS run and goes straight
+    /// to the full run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn note_visionos_cutoff_skips_fast_visionos_run() {
+        let dir = std::env::temp_dir().join(format!(
+            "refryt-ytdlp-visionos-cutoff-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (program, log) = fallback_stub(&dir, None);
+        let resolver = YtDlpResolver::new().with_program(program);
+        resolver.note_visionos_cutoff();
+
+        let stream = resolver
+            .resolve(&VideoId::new("dQw4w9WgXcQ").unwrap())
+            .await
+            .unwrap();
+        let runs = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(stream.itag, 251);
+        assert_eq!(runs.lines().collect::<Vec<_>>(), ["full"]);
     }
 }

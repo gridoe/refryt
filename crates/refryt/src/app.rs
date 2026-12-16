@@ -273,6 +273,37 @@ impl StallGuard {
     }
 }
 
+/// How long [`CutoffReload::WaitingForMpv`] suppresses `state.idle` after `player::reload`
+/// returns while mpv asynchronously opens the fallback URL.
+const CUTOFF_RELOAD_SETTLE: Duration = Duration::from_secs(5);
+
+/// Guards `transport_step`'s `state.idle` queue advance while a cut-off stream is being swapped
+/// onto a fallback client (`IOS_PRODUCER`). Without this, a brief `idle` transition during
+/// `loadfile replace` (or if mpv drained its buffer while resolving) would skip to the next track.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CutoffReload {
+    #[default]
+    Idle,
+    /// `Backend::reload_stream` is resolving the fallback stream.
+    Resolving,
+    /// `player::reload` handed mpv the fallback URL; waiting for mpv to leave `idle`.
+    WaitingForMpv(Instant),
+}
+
+impl CutoffReload {
+    fn suppresses_idle(self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    fn observe(&mut self, idle: bool, now: Instant) {
+        if let Self::WaitingForMpv(since) = *self
+            && (!idle || now.saturating_duration_since(since) >= CUTOFF_RELOAD_SETTLE)
+        {
+            *self = Self::Idle;
+        }
+    }
+}
+
 /// What the OS media widget last showed, as `publish_media` compares it: the track by id and
 /// title, borrowed for the comparison and cloned only when it changes.
 struct MediaKey {
@@ -1775,6 +1806,12 @@ pub struct App {
     /// been superseded (Next/Previous, another queue row, the video toggle, all firing again
     /// before the first one's yt-dlp resolve finished) and must not overwrite `now`.
     play_generation: u64,
+    /// The `play_generation` that has already triggered a mid-stream cutoff reload, capping
+    /// recovery to one swap per play so an outage cannot loop reloads.
+    cutoff_reloaded_gen: Option<u64>,
+    /// Tracks an in-flight mid-stream fallback reload so a brief `idle` transition while mpv
+    /// swaps files (or if the buffer drained while resolving) does not trigger `skip(1)`.
+    cutoff_reload: CutoffReload,
     /// Whether the most recent start went through `Backend::play_video` rather than `play`.
     /// `PlaybackFailed` uses it to fall back to the song's audio instead of leaving the video
     /// view over a frozen frame when the video path is the one that broke.
@@ -2344,6 +2381,8 @@ impl App {
             playback_started: false,
             stall: StallGuard::default(),
             play_generation: 0,
+            cutoff_reloaded_gen: None,
+            cutoff_reload: CutoffReload::Idle,
             play_is_video: false,
             radio: None,
             repeat: RepeatMode::Off,
@@ -3732,7 +3771,12 @@ impl App {
         if self.playback_started {
             self.stall.observe(state.position);
         }
-        if self.playback_started && state.idle && !self.now.resolving {
+        self.cutoff_reload.observe(state.idle, Instant::now());
+        if self.playback_started
+            && state.idle
+            && !self.now.resolving
+            && !self.cutoff_reload.suppresses_idle()
+        {
             self.playback_started = false;
             match self.stall.on_idle(Instant::now()) {
                 // Repeat One replays the track that just ended; anything else advances normally.
@@ -4010,6 +4054,7 @@ impl App {
         // An audio-only track cannot stay in the video view.
         self.video_open = false;
         self.play_is_video = false;
+        self.cutoff_reload = CutoffReload::Idle;
         self.backend.play(
             track,
             handle,
@@ -6405,6 +6450,44 @@ impl App {
                     }
                 }
                 Event::Playing(..) => {}
+                Event::StreamCutoff {
+                    video_id,
+                    generation,
+                } if generation == self.play_generation
+                    && self.cutoff_reloaded_gen != Some(generation)
+                    && self.playback_started
+                    && !self.now.resolving
+                    && !self.video_open =>
+                {
+                    if let Some(player) = self.player.as_mut()
+                        && let Some(handle) = player.handle()
+                    {
+                        self.cutoff_reloaded_gen = Some(generation);
+                        self.cutoff_reload = CutoffReload::Resolving;
+                        let volume = if self.muted { 0.0 } else { self.last_volume };
+                        let fallback_pos = Some(self.player_state.position);
+                        self.backend.reload_stream(
+                            video_id,
+                            handle,
+                            volume,
+                            self.settings.normalise_volume,
+                            fallback_pos,
+                            generation,
+                        );
+                    }
+                }
+                Event::StreamCutoff { .. } => {}
+                Event::StreamReloaded { generation, ok } if generation == self.play_generation => {
+                    if ok {
+                        self.cutoff_reload = CutoffReload::WaitingForMpv(Instant::now());
+                        // Warm the next track on the fallback client now that the visionOS cache
+                        // was cleared.
+                        self.prefetch_next();
+                    } else {
+                        self.cutoff_reload = CutoffReload::Idle;
+                    }
+                }
+                Event::StreamReloaded { .. } => {}
                 Event::Cast(event) => self.on_cast_event(event),
                 Event::Network(network) => self.on_network(network),
                 // A mix card's own play (`play_playlist`), seeded with the mix's id: only the
@@ -10609,5 +10692,34 @@ mod tests {
         assert_eq!(youtube_sentence("HTTP status server error (500)"), None);
         assert_eq!(youtube_sentence("error decoding response body"), None);
         assert_eq!(youtube_sentence(&"x".repeat(200)), None);
+    }
+
+    /// While a cut-off stream is resolving or waiting for mpv to open the fallback URL, a brief
+    /// `idle` frame must not advance the queue; once mpv leaves `idle` (or the settle cap passes),
+    /// normal end-of-track handling resumes.
+    #[test]
+    fn cutoff_reload_suppresses_idle_until_mpv_resumes_or_settles() {
+        let t0 = Instant::now();
+        let mut r = CutoffReload::Idle;
+        assert!(!r.suppresses_idle());
+
+        r = CutoffReload::Resolving;
+        assert!(r.suppresses_idle());
+        r.observe(true, t0);
+        assert!(r.suppresses_idle());
+
+        r = CutoffReload::WaitingForMpv(t0);
+        assert!(r.suppresses_idle());
+        // Still idle 100 ms after loadfile replace: keep suppressing.
+        r.observe(true, t0 + Duration::from_millis(100));
+        assert!(r.suppresses_idle());
+        // mpv opened the fallback URL: idle is false, guard clears.
+        r.observe(false, t0 + Duration::from_millis(150));
+        assert!(!r.suppresses_idle());
+
+        // If mpv never leaves idle, the settle cap unblocks normal handling.
+        r = CutoffReload::WaitingForMpv(t0);
+        r.observe(true, t0 + CUTOFF_RELOAD_SETTLE);
+        assert!(!r.suppresses_idle());
     }
 }
