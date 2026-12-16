@@ -527,8 +527,11 @@ pub enum Event {
         video_id: String,
         generation: u64,
     },
-    /// A cut-off stream was swapped in place onto a fallback client; re-prefetch the next track.
-    StreamReloaded(u64),
+    /// A cut-off stream reload finished: `ok` is true when mpv accepted the fallback load.
+    StreamReloaded {
+        generation: u64,
+        ok: bool,
+    },
     /// The cast receiver has something to say: a phone connected, or asked for something.
     Cast(crate::cast::CastEvent),
     /// The network the computer is on changed, or was looked at for the first time.
@@ -2805,15 +2808,38 @@ impl Backend {
                                 itag = stream.itag,
                                 "reloaded cut-off stream on fallback client"
                             );
-                            Self::emit(&tx, &ctx, Event::StreamReloaded(generation));
+                            Self::emit(
+                                &tx,
+                                &ctx,
+                                Event::StreamReloaded {
+                                    generation,
+                                    ok: true,
+                                },
+                            );
                         }
                         Err(e) => {
                             warn!(%video_id, error = %format!("{e:#}"), "cutoff stream reload failed");
+                            Self::emit(
+                                &tx,
+                                &ctx,
+                                Event::StreamReloaded {
+                                    generation,
+                                    ok: false,
+                                },
+                            );
                         }
                     }
                 }
                 Err(e) => {
                     warn!(%video_id, error = %format!("{e:#}"), "cutoff fallback resolve failed");
+                    Self::emit(
+                        &tx,
+                        &ctx,
+                        Event::StreamReloaded {
+                            generation,
+                            ok: false,
+                        },
+                    );
                 }
             }
         });

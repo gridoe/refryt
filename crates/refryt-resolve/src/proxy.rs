@@ -1345,4 +1345,225 @@ mod tests {
         assert_eq!(cutoffs.load(Ordering::SeqCst), 1);
         assert_eq!(get(&url, None).await.0, 503);
     }
+
+    /// End-to-end fallback test for #48: wires a real `StreamCache<ChainResolver>` (`GuestResolver`
+    /// + `YtDlpResolver`) and `StreamProxy` against a local server that enforces YouTube's
+    /// visionOS 1 MiB 403 cutoff while serving `IOS_PRODUCER` cleanly in full. Verifies that:
+    /// 1. The first play starts on `VISIONOS` (`itag=251`), hits 403 at 1 MiB, refreshes once,
+    ///    still hits 403, fires `on_cutoff` once, and returns 503 on later reconnects.
+    /// 2. `on_cutoff` trips `note_visionos_cutoff()` and clears `StreamCache`.
+    /// 3. Reloading the same track resolves straight via `IOS_PRODUCER` (`itag=140`) without
+    ///    asking `VISIONOS` again, registers a fresh entry with `IOS_PRODUCER_USER_AGENT`, and
+    ///    streams both full reads and mid-track seeks cleanly to EOF.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn end_to_end_visionos_1mib_cutoff_falls_back_to_ios_producer_and_reloads_cleanly() {
+        use crate::{ChainResolver, GuestResolver, StreamCache, StreamResolver, YtDlpResolver};
+
+        let vision_body = data(1_500_000);
+        let ios_body = data(1_300_000);
+        let cutoff_at = FIRST_RANGE + RANGE;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen_clients: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_ios_uas: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (log_clients, log_uas) = (Arc::clone(&seen_clients), Arc::clone(&seen_ios_uas));
+        let (v_data, i_data, srv_base) = (
+            Arc::clone(&vision_body),
+            Arc::clone(&ios_body),
+            base.clone(),
+        );
+
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (v_data, i_data, srv_base) =
+                    (Arc::clone(&v_data), Arc::clone(&i_data), srv_base.clone());
+                let (log_clients, log_uas) = (Arc::clone(&log_clients), Arc::clone(&log_uas));
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let header_end = loop {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                    let content_len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < header_end + content_len {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let path = head.split_whitespace().nth(1).unwrap_or("");
+                    let header_val = |name: &str| {
+                        head.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+                        })
+                    };
+
+                    if path.starts_with("/youtubei/v1/player") {
+                        let req_json: serde_json::Value =
+                            serde_json::from_slice(&raw[header_end..]).unwrap();
+                        let cname = req_json["context"]["client"]["clientName"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned();
+                        log_clients.lock().unwrap().push(cname.clone());
+                        let answer = if cname == "VISIONOS" {
+                            serde_json::json!({
+                                "playabilityStatus": { "status": "OK" },
+                                "streamingData": { "adaptiveFormats": [{
+                                    "itag": 251,
+                                    "mimeType": "audio/webm; codecs=\"opus\"",
+                                    "bitrate": 160000,
+                                    "contentLength": v_data.len().to_string(),
+                                    "url": format!("{srv_base}/visionos?expire=4102444800"),
+                                }]}
+                            })
+                        } else {
+                            serde_json::json!({
+                                "playabilityStatus": { "status": "OK" },
+                                "streamingData": { "adaptiveFormats": [{
+                                    "itag": 140,
+                                    "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                                    "bitrate": 131000,
+                                    "contentLength": i_data.len().to_string(),
+                                    "url": format!("{srv_base}/ios?expire=4102444800"),
+                                }]}
+                            })
+                        };
+                        let body = answer.to_string();
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(reply.as_bytes()).await;
+                    } else if path.starts_with("/visionos") {
+                        let (start, end) =
+                            span(header_val("range").as_deref(), v_data.len() as u64).unwrap();
+                        if start >= cutoff_at {
+                            let _ = socket
+                                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            return;
+                        }
+                        let chunk = &v_data[start as usize..=end as usize];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            chunk.len()
+                        );
+                        let _ = socket.write_all(hdr.as_bytes()).await;
+                        let _ = socket.write_all(chunk).await;
+                    } else if path.starts_with("/ios") {
+                        if let Some(ua) = header_val("user-agent") {
+                            log_uas.lock().unwrap().push(ua);
+                        }
+                        let (start, end) =
+                            span(header_val("range").as_deref(), i_data.len() as u64).unwrap();
+                        let chunk = &i_data[start as usize..=end as usize];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            chunk.len()
+                        );
+                        let _ = socket.write_all(hdr.as_bytes()).await;
+                        let _ = socket.write_all(chunk).await;
+                    }
+                });
+            }
+        });
+
+        let http = reqwest::Client::new();
+        let guest = GuestResolver::new(http.clone()).with_base(&base);
+        let resolver = Arc::new(StreamCache::new(ChainResolver::default_order(
+            guest,
+            YtDlpResolver::new(),
+        )));
+
+        let refreshing = Arc::clone(&resolver);
+        let refresh: Refresh = Arc::new(move |vid| {
+            let r = Arc::clone(&refreshing);
+            Box::pin(async move { r.refresh(&vid).await })
+        });
+        let proxy = StreamProxy::start(&tokio::runtime::Handle::current(), http, refresh).unwrap();
+
+        let cutoff_resolver = Arc::clone(&resolver);
+        let cutoff_seen = Arc::new(AtomicUsize::new(0));
+        let cutoff_flag = Arc::clone(&cutoff_seen);
+        proxy.on_cutoff(Arc::new(move |_vid, by| {
+            if by == crate::VISIONOS_RESOLVER {
+                cutoff_resolver.inner().note_visionos_cutoff();
+                cutoff_resolver.clear();
+            }
+            cutoff_flag.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // 1. Initial resolve picks VISIONOS (itag 251).
+        let initial = resolver.resolve(&id()).await.unwrap();
+        assert_eq!(initial.itag, 251);
+        assert_eq!(initial.resolved_by, crate::VISIONOS_RESOLVER);
+        let url1 = proxy.url_for(&id(), &initial).unwrap();
+
+        // 2. Streaming hits 403 past 1 MiB, refreshes once on VISIONOS, still gets 403, fires cutoff.
+        let resp = reqwest::Client::new()
+            .get(url1.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let _ = resp.bytes().await;
+        assert_eq!(cutoff_seen.load(Ordering::SeqCst), 1);
+
+        // 3. Reconnect on abandoned entry immediately gets 503 with zero extra player requests.
+        assert_eq!(get(&url1, Some("bytes=1114112-")).await.0, 503);
+        assert_eq!(
+            *seen_clients.lock().unwrap(),
+            vec!["VISIONOS", "VISIONOS"],
+            "initial + 1 refresh only"
+        );
+
+        // 4. Cutoff reload resolves straight through IOS_PRODUCER (itag 140), skipping VISIONOS.
+        let fallback = resolver.refresh(&id()).await.unwrap();
+        assert_eq!(fallback.itag, 140);
+        assert_eq!(fallback.resolved_by, "guest:ios_producer");
+        assert_eq!(fallback.user_agent, Some(crate::IOS_PRODUCER_USER_AGENT));
+        assert_eq!(
+            *seen_clients.lock().unwrap(),
+            vec!["VISIONOS", "VISIONOS", "IOS_PRODUCER"]
+        );
+
+        // 5. Re-registering in StreamProxy streams the full track AND mid-track seeks cleanly.
+        let url2 = proxy.url_for(&id(), &fallback).unwrap();
+        let (st_full, bytes_full) = get(&url2, None).await;
+        assert_eq!(st_full, 200);
+        assert_eq!(bytes_full, *ios_body);
+
+        let (st_seek, bytes_seek) = get(&url2, Some("bytes=500000-")).await;
+        assert_eq!(st_seek, 206);
+        assert_eq!(bytes_seek, ios_body[500_000..]);
+
+        // Every upstream IOS_PRODUCER range fetch carried IOS_PRODUCER_USER_AGENT.
+        let uas = seen_ios_uas.lock().unwrap();
+        assert!(!uas.is_empty());
+        assert!(
+            uas.iter().all(|ua| ua == crate::IOS_PRODUCER_USER_AGENT),
+            "{uas:?}"
+        );
+    }
 }

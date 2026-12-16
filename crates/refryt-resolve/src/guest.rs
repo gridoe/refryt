@@ -158,7 +158,7 @@ impl GuestResolver {
     /// Tests point the requests at a local server whose canned streams live on googlevideo, so
     /// the first-byte check is off unless a test turns it back on.
     #[cfg(test)]
-    fn with_base(mut self, base: &str) -> Self {
+    pub(crate) fn with_base(mut self, base: &str) -> Self {
         self.probe = false;
         base.clone_into(&mut self.base);
         self
@@ -234,12 +234,16 @@ impl GuestResolver {
                 self.base
             ))
             .header("Content-Type", "application/json")
-            .header("Origin", "https://www.youtube.com")
             .header("User-Agent", client.user_agent())
             .header("X-Youtube-Client-Name", client.id())
             .header("X-Youtube-Client-Version", client.version())
             .timeout(Duration::from_secs(15))
             .body(player_body(id.as_str(), client, visitor).to_string());
+        // Native app clients (IOS_PRODUCER) do not send an Origin header; browser-shaped
+        // clients (VISIONOS) do.
+        if client == GuestClient::VisionOs {
+            request = request.header("Origin", "https://www.youtube.com");
+        }
         if let Some(visitor) = visitor {
             request = request.header("X-Goog-Visitor-Id", visitor);
         }
