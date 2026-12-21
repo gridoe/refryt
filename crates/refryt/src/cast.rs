@@ -297,6 +297,9 @@ struct Store {
     /// The screen id YouTube issued for each theme, by its code.
     #[serde(default)]
     screens: BTreeMap<String, String>,
+    /// The secret YouTube pairs with each screen id, by theme code.
+    #[serde(default)]
+    screen_secrets: BTreeMap<String, String>,
 }
 
 impl Store {
@@ -623,10 +626,18 @@ impl Receiver {
             name: self.name.clone(),
             device_id: self.store.device_id.clone(),
         };
+        let screen = self
+            .store
+            .screens
+            .get(theme.code())
+            .map(|id| lounge::Screen {
+                id: id.clone(),
+                secret: self.store.screen_secrets.get(theme.code()).cloned(),
+            });
         let session = Session::start(
             theme,
             identity,
-            self.store.screens.get(theme.code()).cloned(),
+            screen,
             self.http.clone(),
             self.session_events.clone(),
         );
@@ -655,12 +666,21 @@ impl Receiver {
         launches: &mpsc::UnboundedSender<dial::Launch>,
     ) {
         match event {
-            SessionEvent::Up { theme, screen_id } => {
+            SessionEvent::Up { theme, screen } => {
                 self.up.insert(theme);
-                if self.store.screens.get(theme.code()) != Some(&screen_id) {
-                    self.store
-                        .screens
-                        .insert(theme.code().to_owned(), screen_id);
+                let code = theme.code();
+                let changed = self.store.screens.get(code) != Some(&screen.id)
+                    || self.store.screen_secrets.get(code) != screen.secret.as_ref();
+                if changed {
+                    self.store.screens.insert(code.to_owned(), screen.id);
+                    match screen.secret {
+                        Some(secret) => {
+                            self.store.screen_secrets.insert(code.to_owned(), secret);
+                        }
+                        None => {
+                            self.store.screen_secrets.remove(code);
+                        }
+                    }
                     let store = self.store.clone();
                     tokio::task::spawn_blocking(move || store.save());
                 }
@@ -1764,11 +1784,15 @@ mod tests {
         assert!(store.uuid.is_empty());
         store.uuid = lounge::uuid();
         store.screens.insert("m".to_owned(), "screen".to_owned());
+        store
+            .screen_secrets
+            .insert("m".to_owned(), "secret".to_owned());
         let back: Store = serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
         assert_eq!(back, store);
         // A file from before a field existed still reads.
         let old: Store = serde_json::from_str(r#"{"uuid":"u"}"#).unwrap();
         assert_eq!(old.uuid, "u");
         assert!(old.screens.is_empty());
+        assert!(old.screen_secrets.is_empty());
     }
 }

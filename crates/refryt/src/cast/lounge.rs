@@ -26,6 +26,7 @@ use tokio::sync::{Mutex, Notify, mpsc};
 
 const BASE: &str = "https://www.youtube.com/api/lounge";
 const BIND: &str = "https://www.youtube.com/api/lounge/bc/bind";
+const GENERATE_SCREEN_ID: &str = "https://www.youtube.com/api/lounge/pairing/generate_screen_id?enable_screen_id_secret_generation=true";
 
 /// How long a request that is not the long-poll may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -114,14 +115,21 @@ impl Outgoing {
     }
 }
 
+/// A screen's identity with YouTube: its id and the secret YouTube binds it to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Screen {
+    pub(crate) id: String,
+    pub(crate) secret: Option<String>,
+}
+
 /// What a session tells the receiver.
 #[derive(Debug)]
 pub(crate) enum SessionEvent {
-    /// The screen is bound and listening. Carries its id, to be kept for the next launch: a
-    /// phone that paired once finds the same screen again.
+    /// The screen is bound and listening. Carries its id and secret, to be kept for the next
+    /// launch: a phone that paired once finds the same screen again.
     Up {
         theme: Theme,
-        screen_id: String,
+        screen: Screen,
     },
     /// The session is gone and is being rebuilt; nothing sent meanwhile arrives.
     Down {
@@ -148,6 +156,7 @@ const SCREEN_APP: &str = "refryt";
 
 /// The bound channel: what every request after the bind has to carry.
 struct Channel {
+    screen: Screen,
     token: String,
     sid: String,
     gsessionid: String,
@@ -163,8 +172,8 @@ struct Shared {
     theme: Theme,
     identity: Identity,
     http: reqwest::Client,
-    /// The screen id, once YouTube issued one (or the stored one was accepted).
-    screen_id: std::sync::Mutex<Option<String>>,
+    /// The screen id and secret, once YouTube issued them (or the stored pair was accepted).
+    screen: std::sync::Mutex<Option<Screen>>,
     channel: Mutex<Option<Channel>>,
     /// Rung by the writer when a post was refused in a way a new session fixes.
     broken: Notify,
@@ -187,12 +196,12 @@ impl Drop for Session {
 }
 
 impl Session {
-    /// Start binding a screen for `theme`, reusing `screen_id` when one was kept. Returns at
+    /// Start binding a screen for `theme`, reusing `screen` when a full pair was kept. Returns at
     /// once; [`SessionEvent::Up`] says when it is listening.
     pub(crate) fn start(
         theme: Theme,
         identity: Identity,
-        screen_id: Option<String>,
+        screen: Option<Screen>,
         http: reqwest::Client,
         events: mpsc::UnboundedSender<SessionEvent>,
     ) -> Self {
@@ -200,7 +209,7 @@ impl Session {
             theme,
             identity,
             http,
-            screen_id: std::sync::Mutex::new(screen_id),
+            screen: std::sync::Mutex::new(screen),
             channel: Mutex::new(None),
             broken: Notify::new(),
             events,
@@ -262,20 +271,25 @@ enum PollEnd {
 
 impl Shared {
     async fn register_pairing_code(&self, code: &str) -> Result<()> {
-        let screen_id = self
-            .screen_id
+        let screen = self
+            .screen
             .lock()
             .unwrap()
             .clone()
             .context("the screen is not bound yet")?;
-        let body = form(&[
+        let mut pairs = vec![
             ("access_type", "permanent"),
             ("app", SCREEN_APP),
             ("pairing_code", code),
-            ("screen_id", &screen_id),
-            ("screen_name", &self.identity.name),
-            ("device_id", &self.identity.device_id),
-        ]);
+            ("screen_id", screen.id.as_str()),
+            ("screen_name", self.identity.name.as_str()),
+            ("device_id", self.identity.device_id.as_str()),
+        ];
+        if let Some(secret) = screen.secret.as_deref() {
+            pairs.push(("screenId", screen.id.as_str()));
+            pairs.push(("screenIdSecret", secret));
+        }
+        let body = form(&pairs);
         let response = self
             .http
             .post(format!("{BASE}/pairing/register_pairing_code"))
@@ -354,31 +368,31 @@ impl Shared {
         });
     }
 
-    /// Get a screen id and a token, bind the channel, and hand the receiver what the bind
-    /// answered with. Returns how long the token is good for.
+    /// Get a screen id (with its secret) and a token, bind the channel, and hand the receiver
+    /// what the bind answered with. Returns how long the token is good for.
     async fn establish(&self) -> Result<Duration> {
-        let stored = self.screen_id.lock().unwrap().clone();
-        let (screen_id, token) = match stored {
-            Some(id) => match self.lounge_token(&id).await {
-                Ok(token) => (id, token),
+        let stored = self.screen.lock().unwrap().clone();
+        let (screen, token) = match stored.filter(|s| s.secret.is_some()) {
+            Some(screen) => match self.lounge_token(&screen.id).await {
+                Ok(token) => (screen, token),
                 // The kept id may have been retired: a fresh one costs a request, and only a
                 // phone that paired by TV code would notice the difference.
                 Err(e) => {
                     tracing::debug!(error = %format!("{e:#}"), "cast: the kept screen id was refused");
-                    let id = self.generate_screen_id().await?;
-                    let token = self.lounge_token(&id).await?;
-                    (id, token)
+                    let screen = self.generate_screen_id().await?;
+                    let token = self.lounge_token(&screen.id).await?;
+                    (screen, token)
                 }
             },
             None => {
-                let id = self.generate_screen_id().await?;
-                let token = self.lounge_token(&id).await?;
-                (id, token)
+                let screen = self.generate_screen_id().await?;
+                let token = self.lounge_token(&screen.id).await?;
+                (screen, token)
             }
         };
-        *self.screen_id.lock().unwrap() = Some(screen_id.clone());
+        *self.screen.lock().unwrap() = Some(screen.clone());
 
-        let mut query = self.common(&token.token);
+        let mut query = self.common(&token.token, &screen);
         let rid = first_rid();
         query.push(("deviceInfo", device_info()));
         query.push(("RID", rid.to_string()));
@@ -419,6 +433,7 @@ impl Shared {
             bail!("the lounge's answer named no session");
         };
         *self.channel.lock().await = Some(Channel {
+            screen: screen.clone(),
             token: token.token,
             sid,
             gsessionid,
@@ -429,7 +444,7 @@ impl Shared {
         tracing::info!(theme = self.theme.code(), "cast: the screen is bound");
         let _ = self.events.send(SessionEvent::Up {
             theme: self.theme,
-            screen_id,
+            screen,
         });
         self.forward(messages);
         Ok(token.refresh)
@@ -448,10 +463,10 @@ impl Shared {
         }
     }
 
-    async fn generate_screen_id(&self) -> Result<String> {
+    async fn generate_screen_id(&self) -> Result<Screen> {
         let response = self
             .http
-            .get(format!("{BASE}/pairing/generate_screen_id"))
+            .get(GENERATE_SCREEN_ID)
             .timeout(REQUEST_TIMEOUT)
             .send()
             .await
@@ -459,12 +474,8 @@ impl Shared {
         if !response.status().is_success() {
             bail!("YouTube issued no screen id ({})", response.status());
         }
-        let id = response.text().await.context("unreadable screen id")?;
-        let id = id.trim();
-        if id.is_empty() || id.len() > 128 || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
-            bail!("YouTube's screen id does not look like one");
-        }
-        Ok(id.to_owned())
+        let body = response.text().await.context("unreadable screen id")?;
+        parse_screen(&body)
     }
 
     async fn lounge_token(&self, screen_id: &str) -> Result<Token> {
@@ -486,8 +497,8 @@ impl Shared {
     }
 
     /// The fields every bind request carries.
-    fn common(&self, token: &str) -> Vec<(&'static str, String)> {
-        vec![
+    fn common(&self, token: &str, screen: &Screen) -> Vec<(&'static str, String)> {
+        let mut query = vec![
             ("device", "LOUNGE_SCREEN".to_owned()),
             ("id", self.identity.device_id.clone()),
             ("obfuscatedGaiaId", String::new()),
@@ -502,7 +513,9 @@ impl Shared {
             ("v", "2".to_owned()),
             ("zx", zx()),
             ("t", "1".to_owned()),
-        ]
+        ];
+        append_screen(&mut query, screen);
+        query
     }
 
     /// One long-poll: open it, forward what arrives, return why it ended.
@@ -512,7 +525,7 @@ impl Shared {
             let Some(channel) = guard.as_ref() else {
                 return PollEnd::Session("no channel".to_owned());
             };
-            let mut query = self.common(&channel.token);
+            let mut query = self.common(&channel.token, &channel.screen);
             query.push(("RID", "rpc".to_owned()));
             query.push(("SID", channel.sid.clone()));
             query.push(("CI", "0".to_owned()));
@@ -589,7 +602,7 @@ impl Shared {
             let Some(channel) = guard.as_ref() else {
                 bail!("the session is down");
             };
-            let mut query = self.common(&channel.token);
+            let mut query = self.common(&channel.token, &channel.screen);
             query.push(("deviceInfo", device_info()));
             query.push(("SID", channel.sid.clone()));
             query.push(("RID", channel.rid.to_string()));
@@ -664,6 +677,46 @@ fn describe(error: &reqwest::Error) -> String {
 struct Token {
     token: String,
     refresh: Duration,
+}
+
+fn valid_screen_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Read `generate_screen_id`'s JSON (`{"screenId":"…","screenIdSecret":"…"}`), falling back to
+/// the older plain-text id if YouTube ever answers without JSON.
+fn parse_screen(raw: &str) -> Result<Screen> {
+    let trimmed = raw.trim();
+    if let Ok(json) = serde_json::from_str::<Value>(trimmed)
+        && let Some(id) = json.get("screenId").and_then(Value::as_str)
+    {
+        if !valid_screen_id(id) {
+            bail!("YouTube's screen id does not look like one");
+        }
+        let secret = json
+            .get("screenIdSecret")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        return Ok(Screen {
+            id: id.to_owned(),
+            secret,
+        });
+    }
+    if !valid_screen_id(trimmed) {
+        bail!("YouTube's screen id does not look like one");
+    }
+    Ok(Screen {
+        id: trimmed.to_owned(),
+        secret: None,
+    })
+}
+
+fn append_screen(query: &mut Vec<(&'static str, String)>, screen: &Screen) {
+    if let Some(secret) = screen.secret.as_deref() {
+        query.push(("screenId", screen.id.clone()));
+        query.push(("screenIdSecret", secret.to_owned()));
+    }
 }
 
 /// `{"screens":[{"loungeToken":…,"refreshIntervalInMillis":…}]}`.
@@ -916,6 +969,33 @@ mod tests {
         assert!(parts[2].starts_with('4'));
         assert!(matches!(parts[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b'));
         assert_ne!(id, uuid());
+    }
+
+    #[test]
+    fn a_generated_screen_is_parsed_from_json_or_plain_text() {
+        let json = r#"{"screenId":"9d2ec8f25affb30e065aaa4aea44e373","screenIdSecret":"sec123"}"#;
+        let screen = parse_screen(json).unwrap();
+        assert_eq!(screen.id, "9d2ec8f25affb30e065aaa4aea44e373");
+        assert_eq!(screen.secret.as_deref(), Some("sec123"));
+
+        let legacy = parse_screen("  lrtn9mauhikap04esj3oqnutj4\n").unwrap();
+        assert_eq!(legacy.id, "lrtn9mauhikap04esj3oqnutj4");
+        assert!(legacy.secret.is_none());
+
+        assert!(parse_screen("not valid!").is_err());
+        assert!(parse_screen(r#"{"screenId":"bad!"}"#).is_err());
+
+        let mut query = Vec::new();
+        append_screen(&mut query, &legacy);
+        assert!(query.is_empty());
+        append_screen(&mut query, &screen);
+        assert_eq!(
+            query,
+            vec![
+                ("screenId", "9d2ec8f25affb30e065aaa4aea44e373".to_owned()),
+                ("screenIdSecret", "sec123".to_owned()),
+            ]
+        );
     }
 
     #[test]
