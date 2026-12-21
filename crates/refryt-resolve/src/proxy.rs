@@ -615,11 +615,27 @@ async fn fetch_range(
     if !status.is_success() {
         bail!("the stream host answered {status} for bytes {start}-{end}");
     }
-    Ok(response
+    if status == reqwest::StatusCode::OK && start > 0 {
+        bail!("the stream host ignored the range request at {start}");
+    }
+    let mut bytes = response
         .bytes()
         .await
         .context("the stream host stopped mid-range")?
-        .to_vec())
+        .to_vec();
+    let expected = (end - start + 1) as usize;
+    if bytes.len() > expected {
+        tracing::debug!(
+            id = %entry.id,
+            start,
+            end,
+            got = bytes.len(),
+            expected,
+            "stream proxy: truncating upstream range past requested end"
+        );
+        bytes.truncate(expected);
+    }
+    Ok(bytes)
 }
 
 struct Request {
@@ -1151,15 +1167,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Regression: bytes arriving past the known length (a mirror failover padding a
-    /// range) must not extend the partial past EOF, or coverage can never become
-    /// `[(0, length)]` and the song is never kept. A later seek to the exact end must
-    /// still complete and finish the file.
+    /// Regression: bytes arriving past the known length must neither extend the partial past
+    /// EOF (which would prevent `covered == [(0, length)]` from ever firing) nor overflow the
+    /// HTTP response sent to mpv.
+    #[test]
+    fn recorder_clips_and_ignores_bytes_past_length() {
+        let dir = scratch("recorder-past-eof");
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&kept);
+        let recording = Arc::new(Recording {
+            dir: dir.clone(),
+            done: Arc::new(move |id, path, len| seen.lock().unwrap().push((id, path, len))),
+        });
+        let vid = id();
+        let mut recorder = Recorder::start(&recording, &vid, "audio/webm").unwrap();
+        let length = 100u64;
+
+        // Entire chunk past EOF is ignored without completing or growing the file.
+        assert!(!recorder.write(100, &[0xaa; 20], length).unwrap());
+        assert!(recorder.covered.is_empty());
+
+        // First half covers 0..64.
+        assert!(!recorder.write(0, &[1u8; 64], length).unwrap());
+        // Straddling chunk covers 64..100 and drops the trailing 28 bytes.
+        let mut tail = vec![2u8; 36];
+        tail.extend([3u8; 28]);
+        assert!(recorder.write(64, &tail, length).unwrap());
+        assert_eq!(recorder.covered, vec![(0, length)]);
+
+        recorder.finish(&vid, length);
+        let kept = kept.lock().unwrap().clone();
+        assert_eq!(kept.len(), 1);
+        let on_disk = std::fs::read(&kept[0].1).unwrap();
+        assert_eq!(on_disk.len(), length as usize);
+        assert_eq!(&on_disk[..64], &[1u8; 64]);
+        assert_eq!(&on_disk[64..], &[2u8; 36]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn bytes_past_the_known_length_do_not_block_completion() {
-        let dir = scratch("past-eof");
-        let body = data(300_000);
-        let (base, _, _) = fake_host(Arc::clone(&body), 0).await;
+    async fn upstream_bytes_past_requested_range_are_clipped_and_kept() {
+        let dir = scratch("past-eof-proxy");
+        let body = data(120_000);
+        let extra_body = Arc::clone(&body);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&extra_body);
+                tokio::spawn(async move {
+                    let request = read_request(&mut socket).await.unwrap();
+                    let (start, end) = span(request.range.as_deref(), data.len() as u64).unwrap();
+                    let mut chunk = data[start as usize..=end as usize].to_vec();
+                    // Over-deliver past the requested end (and past EOF on the last range).
+                    chunk.extend([0xff; 64]);
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        chunk.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&chunk).await;
+                });
+            }
+        });
         let proxy = StreamProxy::start(
             &tokio::runtime::Handle::current(),
             reqwest::Client::new(),
@@ -1172,12 +1245,11 @@ mod tests {
             .url_for(&id(), &stream(&format!("{base}/a"), body.len()))
             .unwrap();
 
-        // Read everything in one go (200 with Content-Length == entry.length).
-        let (_status, bytes) = get(&url, None).await;
-        assert_eq!(bytes.len(), body.len());
-        assert_eq!(kept.lock().unwrap().len(), 1, "kept after full read");
+        let (status, got) = get(&url, None).await;
+        assert_eq!(status, 200);
+        assert_eq!(got, *body);
+        assert_eq!(kept.lock().unwrap().len(), 1, "kept after clipped read");
 
-        // Nothing left on disk as a partial; the finished file has the exact length.
         let files: Vec<PathBuf> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -1186,6 +1258,52 @@ mod tests {
         assert_eq!(files.len(), 1, "{files:?}");
         assert_eq!(std::fs::read(&files[0]).unwrap(), *body);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn upstream_ignoring_range_on_nonzero_offset_is_rejected() {
+        let body = data(120_000);
+        let server_body = Arc::clone(&body);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&server_body);
+                tokio::spawn(async move {
+                    let _ = read_request(&mut socket).await.unwrap();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&data).await;
+                });
+            }
+        });
+        let proxy = StreamProxy::start(
+            &tokio::runtime::Handle::current(),
+            reqwest::Client::new(),
+            no_refresh(),
+        )
+        .unwrap();
+        let url = proxy
+            .url_for(&id(), &stream(&format!("{base}/a"), body.len()))
+            .unwrap();
+
+        let resp = reqwest::Client::new()
+            .get(url)
+            .header("Range", "bytes=1000-")
+            .send()
+            .await
+            .unwrap();
+        let got = resp.bytes().await.unwrap_or_default();
+        assert!(
+            got.is_empty(),
+            "must not splice offset-0 bytes at offset 1000"
+        );
     }
 
     /// Read in pieces and out of order, as a seek does, it is still finished once all is there.
