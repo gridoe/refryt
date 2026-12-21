@@ -131,6 +131,34 @@ impl Recorder {
         if bytes.is_empty() {
             return Ok(false);
         }
+        // Ignore range reads that run past the known length. A mirror failover inside
+        // `fetch_range` (or a short upstream answer padded by a proxy range) can hand back
+        // bytes beyond EOF; writing them at their true offset would extend the partial
+        // past `length`, so `covered == [(0, length)]` could never become true and the
+        // song would pin the UI in a perpetual "downloading next track" state.
+        let end = offset.saturating_add(bytes.len() as u64);
+        if end > length {
+            let keep = length.saturating_sub(offset) as usize;
+            if keep == 0 {
+                tracing::debug!(
+                    offset,
+                    len = bytes.len() as u64,
+                    length,
+                    "stream proxy: ignoring bytes past end of stream"
+                );
+                return Ok(false);
+            }
+            tracing::debug!(
+                offset,
+                len = bytes.len() as u64,
+                length,
+                "stream proxy: truncating bytes past end of stream"
+            );
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.write_all(&bytes[..keep])?;
+            cover(&mut self.covered, offset, offset + keep as u64);
+            return Ok(self.covered == [(0, length)]);
+        }
         self.file.seek(SeekFrom::Start(offset))?;
         self.file.write_all(bytes)?;
         cover(&mut self.covered, offset, offset + bytes.len() as u64);
@@ -490,8 +518,9 @@ async fn fetch_range(
     end: u64,
 ) -> Result<Vec<u8>> {
     // Bound each attempt through response headers, including DNS/TCP/TLS and pooled
-    // connections. Leave body reads unbounded: a healthy 1 MiB range can take longer
-    // than the deadline.
+    // connections. Body reads rely on the client's stall `read_timeout` rather than this
+    // short header deadline, since a healthy 1 MiB range on a slow link can take longer
+    // than STREAM_DEADLINE overall while still making progress.
     let get = |url: Url, ua: &'static str| async move {
         Ok::<_, anyhow::Error>(
             tokio::time::timeout(
@@ -587,11 +616,55 @@ async fn fetch_range(
     if !status.is_success() {
         bail!("the stream host answered {status} for bytes {start}-{end}");
     }
-    Ok(response
-        .bytes()
-        .await
-        .context("the stream host stopped mid-range")?
-        .to_vec())
+    if status == reqwest::StatusCode::OK && start > 0 {
+        bail!("the stream host ignored the range request at {start}");
+    }
+    let mut bytes = match response.bytes().await {
+        Ok(bytes) => bytes.to_vec(),
+        Err(first_err) => {
+            // The host answered headers then stalled (read_timeout) or dropped mid-range:
+            // fail over to a mirror so later ranges do not stay pinned to the stalled node.
+            let current = entry.url.lock().unwrap().clone();
+            let current_ua = *entry.user_agent.lock().unwrap();
+            let mut recovered = None;
+            for node in crate::mn_mirrors(&current) {
+                let Some(mirrored) = crate::mirror_url(&current, &node) else {
+                    continue;
+                };
+                if let Ok(answered) = get(mirrored.clone(), current_ua).await
+                    && answered.status().is_success()
+                    && !(answered.status() == reqwest::StatusCode::OK && start > 0)
+                    && let Ok(bytes) = answered.bytes().await
+                {
+                    tracing::info!(
+                        id = %entry.id,
+                        host = mirrored.host_str().unwrap_or_default(),
+                        "stream proxy: host stalled mid-range; reading from a mirror"
+                    );
+                    *entry.url.lock().unwrap() = mirrored;
+                    recovered = Some(bytes.to_vec());
+                    break;
+                }
+            }
+            match recovered {
+                Some(bytes) => bytes,
+                None => return Err(first_err).context("the stream host stopped mid-range"),
+            }
+        }
+    };
+    let expected = (end - start + 1) as usize;
+    if bytes.len() > expected {
+        tracing::debug!(
+            id = %entry.id,
+            start,
+            end,
+            got = bytes.len(),
+            expected,
+            "stream proxy: truncating upstream range past requested end"
+        );
+        bytes.truncate(expected);
+    }
+    Ok(bytes)
 }
 
 struct Request {
@@ -1121,6 +1194,236 @@ mod tests {
             "no extra requests for keeping it"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Regression: bytes arriving past the known length must neither extend the partial past
+    /// EOF (which would prevent `covered == [(0, length)]` from ever firing) nor overflow the
+    /// HTTP response sent to mpv.
+    #[test]
+    fn recorder_clips_and_ignores_bytes_past_length() {
+        let dir = scratch("recorder-past-eof");
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&kept);
+        let recording = Arc::new(Recording {
+            dir: dir.clone(),
+            done: Arc::new(move |id, path, len| seen.lock().unwrap().push((id, path, len))),
+        });
+        let vid = id();
+        let mut recorder = Recorder::start(&recording, &vid, "audio/webm").unwrap();
+        let length = 100u64;
+
+        // Entire chunk past EOF is ignored without completing or growing the file.
+        assert!(!recorder.write(100, &[0xaa; 20], length).unwrap());
+        assert!(recorder.covered.is_empty());
+
+        // First half covers 0..64.
+        assert!(!recorder.write(0, &[1u8; 64], length).unwrap());
+        // Straddling chunk covers 64..100 and drops the trailing 28 bytes.
+        let mut tail = vec![2u8; 36];
+        tail.extend([3u8; 28]);
+        assert!(recorder.write(64, &tail, length).unwrap());
+        assert_eq!(recorder.covered, vec![(0, length)]);
+
+        recorder.finish(&vid, length);
+        let kept = kept.lock().unwrap().clone();
+        assert_eq!(kept.len(), 1);
+        let on_disk = std::fs::read(&kept[0].1).unwrap();
+        assert_eq!(on_disk.len(), length as usize);
+        assert_eq!(&on_disk[..64], &[1u8; 64]);
+        assert_eq!(&on_disk[64..], &[2u8; 36]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn upstream_bytes_past_requested_range_are_clipped_and_kept() {
+        let dir = scratch("past-eof-proxy");
+        let body = data(120_000);
+        let extra_body = Arc::clone(&body);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&extra_body);
+                tokio::spawn(async move {
+                    let request = read_request(&mut socket).await.unwrap();
+                    let (start, end) = span(request.range.as_deref(), data.len() as u64).unwrap();
+                    let mut chunk = data[start as usize..=end as usize].to_vec();
+                    // Over-deliver past the requested end (and past EOF on the last range).
+                    chunk.extend([0xff; 64]);
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        chunk.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&chunk).await;
+                });
+            }
+        });
+        let proxy = StreamProxy::start(
+            &tokio::runtime::Handle::current(),
+            reqwest::Client::new(),
+            no_refresh(),
+        )
+        .unwrap();
+        let (kept, to) = keeping(&dir);
+        proxy.record_to(to);
+        let url = proxy
+            .url_for(&id(), &stream(&format!("{base}/a"), body.len()))
+            .unwrap();
+
+        let (status, got) = get(&url, None).await;
+        assert_eq!(status, 200);
+        assert_eq!(got, *body);
+        assert_eq!(kept.lock().unwrap().len(), 1, "kept after clipped read");
+
+        let files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(std::fs::read(&files[0]).unwrap(), *body);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn upstream_ignoring_range_on_nonzero_offset_is_rejected() {
+        let body = data(120_000);
+        let server_body = Arc::clone(&body);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&server_body);
+                tokio::spawn(async move {
+                    let _ = read_request(&mut socket).await.unwrap();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&data).await;
+                });
+            }
+        });
+        let proxy = StreamProxy::start(
+            &tokio::runtime::Handle::current(),
+            reqwest::Client::new(),
+            no_refresh(),
+        )
+        .unwrap();
+        let url = proxy
+            .url_for(&id(), &stream(&format!("{base}/a"), body.len()))
+            .unwrap();
+
+        let resp = reqwest::Client::new()
+            .get(url)
+            .header("Range", "bytes=1000-")
+            .send()
+            .await
+            .unwrap();
+        let got = resp.bytes().await.unwrap_or_default();
+        assert!(
+            got.is_empty(),
+            "must not splice offset-0 bytes at offset 1000"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proxy_recovers_on_mirror_when_primary_stalls_mid_body() {
+        use std::time::Duration;
+
+        const PRIMARY: &str = "rr1---sn-primary.googlevideo.com";
+        const MIRROR: &str = "rr1---sn-mirror.googlevideo.com";
+
+        let body = data(100_000);
+        let server_body = Arc::clone(&body);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_hosts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let hosts_log = Arc::clone(&seen_hosts);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&server_body);
+                let hosts_log = Arc::clone(&hosts_log);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        let Ok(n) = socket.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let raw = String::from_utf8_lossy(&buf);
+                    let host = raw
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("host")
+                                .then(|| v.trim().split(':').next().unwrap_or("").to_owned())
+                        })
+                        .unwrap_or_default();
+                    let req = parse_request(&raw).unwrap();
+                    hosts_log.lock().unwrap().push(host.clone());
+                    let (start, end) = span(req.range.as_deref(), data.len() as u64).unwrap();
+                    let chunk = &data[start as usize..=end as usize];
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        chunk.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    if host == PRIMARY {
+                        // Send headers and a partial slice, then hang so read_timeout fires.
+                        let _ = socket.write_all(&chunk[..16.min(chunk.len())]).await;
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        return;
+                    }
+                    let _ = socket.write_all(chunk).await;
+                });
+            }
+        });
+
+        let http = reqwest::Client::builder()
+            .read_timeout(Duration::from_millis(300))
+            .resolve(PRIMARY, addr)
+            .resolve(MIRROR, addr)
+            .build()
+            .unwrap();
+        let proxy =
+            StreamProxy::start(&tokio::runtime::Handle::current(), http, no_refresh()).unwrap();
+        let upstream = format!(
+            "http://{PRIMARY}:{}/videoplayback?mn=sn-primary,sn-mirror",
+            addr.port()
+        );
+        let url = proxy
+            .url_for(&id(), &stream(&upstream, body.len()))
+            .unwrap();
+
+        let (status, got) = tokio::time::timeout(Duration::from_secs(5), get(&url, None))
+            .await
+            .expect("stalled body should time out and fail over to mirror");
+        assert_eq!(status, 200);
+        assert_eq!(got, *body);
+        let hosts = seen_hosts.lock().unwrap().clone();
+        assert!(hosts.len() >= 2, "{hosts:?}");
+        assert_eq!(hosts[0], PRIMARY);
+        assert!(hosts[1..].iter().all(|h| h == MIRROR), "{hosts:?}");
     }
 
     /// Read in pieces and out of order, as a seek does, it is still finished once all is there.
