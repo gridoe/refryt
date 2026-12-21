@@ -8,6 +8,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 use libmpv2::Mpv;
 use refryt_resolve::{
@@ -966,8 +967,14 @@ impl Backend {
         // a pooled one ~0.7 s for a whole MiB (measured 2026-09-23). Media deadlines live in
         // the first-byte probe and proxy sends, leaving guest player requests their own
         // request allowance.
+        // Body reads are deadline'd too: a pooled connection to a dead node can hand back
+        // headers and then stall forever, and an unbounded `bytes()` would park the proxy
+        // task (and the UI behind it) on that socket indefinitely. This is a stall
+        // watchdog, not a total deadline — large ranges on slow links still pass, because
+        // progress resets the clock.
         let stream_http = reqwest::Client::builder()
-            .pool_idle_timeout(std::time::Duration::from_secs(90))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .read_timeout(Duration::from_secs(20))
             .build()
             .map_err(|e| anyhow::anyhow!("could not build the stream client: {e}"))?;
         let mut guest = refryt_resolve::GuestResolver::new(stream_http.clone());

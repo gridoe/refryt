@@ -131,6 +131,34 @@ impl Recorder {
         if bytes.is_empty() {
             return Ok(false);
         }
+        // Ignore range reads that run past the known length. A mirror failover inside
+        // `fetch_range` (or a short upstream answer padded by a proxy range) can hand back
+        // bytes beyond EOF; writing them at their true offset would extend the partial
+        // past `length`, so `covered == [(0, length)]` could never become true and the
+        // song would pin the UI in a perpetual "downloading next track" state.
+        let end = offset.saturating_add(bytes.len() as u64);
+        if end > length {
+            let keep = length.saturating_sub(offset) as usize;
+            if keep == 0 {
+                tracing::debug!(
+                    offset,
+                    len = bytes.len() as u64,
+                    length,
+                    "stream proxy: ignoring bytes past end of stream"
+                );
+                return Ok(false);
+            }
+            tracing::debug!(
+                offset,
+                len = bytes.len() as u64,
+                length,
+                "stream proxy: truncating bytes past end of stream"
+            );
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.write_all(&bytes[..keep])?;
+            cover(&mut self.covered, offset, offset + keep as u64);
+            return Ok(self.covered == [(0, length)]);
+        }
         self.file.seek(SeekFrom::Start(offset))?;
         self.file.write_all(bytes)?;
         cover(&mut self.covered, offset, offset + bytes.len() as u64);
@@ -1120,6 +1148,43 @@ mod tests {
             4,
             "no extra requests for keeping it"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Regression: bytes arriving past the known length (a mirror failover padding a
+    /// range) must not extend the partial past EOF, or coverage can never become
+    /// `[(0, length)]` and the song is never kept. A later seek to the exact end must
+    /// still complete and finish the file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bytes_past_the_known_length_do_not_block_completion() {
+        let dir = scratch("past-eof");
+        let body = data(300_000);
+        let (base, _, _) = fake_host(Arc::clone(&body), 0).await;
+        let proxy = StreamProxy::start(
+            &tokio::runtime::Handle::current(),
+            reqwest::Client::new(),
+            no_refresh(),
+        )
+        .unwrap();
+        let (kept, to) = keeping(&dir);
+        proxy.record_to(to);
+        let url = proxy
+            .url_for(&id(), &stream(&format!("{base}/a"), body.len()))
+            .unwrap();
+
+        // Read everything in one go (200 with Content-Length == entry.length).
+        let (_status, bytes) = get(&url, None).await;
+        assert_eq!(bytes.len(), body.len());
+        assert_eq!(kept.lock().unwrap().len(), 1, "kept after full read");
+
+        // Nothing left on disk as a partial; the finished file has the exact length.
+        let files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(std::fs::read(&files[0]).unwrap(), *body);
         let _ = std::fs::remove_dir_all(dir);
     }
 
