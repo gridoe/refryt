@@ -372,41 +372,38 @@ impl Shared {
     /// what the bind answered with. Returns how long the token is good for.
     async fn establish(&self) -> Result<Duration> {
         let stored = self.screen.lock().unwrap().clone();
-        let (screen, token) = match stored.filter(|s| s.secret.is_some()) {
+        let (mut screen, mut token, reused) = match stored.filter(|s| s.secret.is_some()) {
             Some(screen) => match self.lounge_token(&screen.id).await {
-                Ok(token) => (screen, token),
+                Ok(token) => (screen, token, true),
                 // The kept id may have been retired: a fresh one costs a request, and only a
                 // phone that paired by TV code would notice the difference.
                 Err(e) => {
                     tracing::debug!(error = %format!("{e:#}"), "cast: the kept screen id was refused");
                     let screen = self.generate_screen_id().await?;
                     let token = self.lounge_token(&screen.id).await?;
-                    (screen, token)
+                    (screen, token, false)
                 }
             },
             None => {
                 let screen = self.generate_screen_id().await?;
                 let token = self.lounge_token(&screen.id).await?;
-                (screen, token)
+                (screen, token, false)
             }
         };
         *self.screen.lock().unwrap() = Some(screen.clone());
 
-        let mut query = self.common(&token.token, &screen);
-        let rid = first_rid();
-        query.push(("deviceInfo", device_info()));
-        query.push(("RID", rid.to_string()));
-        query.push(("CVER", "1".to_owned()));
-        let url = url::Url::parse_with_params(BIND, &query).context("bad bind URL")?;
-        let response = self
-            .http
-            .post(url)
-            .header(reqwest::header::CONTENT_TYPE, FORM)
-            .body(form(&[("count", "0")]))
-            .timeout(REQUEST_TIMEOUT)
-            .send()
-            .await
-            .context("could not reach the lounge")?;
+        let mut rid = first_rid();
+        let mut response = self.send_bind(&token.token, &screen, rid).await?;
+        if reused && response.status() == reqwest::StatusCode::FORBIDDEN {
+            // A stored screen id can still get a lounge token even after its secret was revoked
+            // or replaced; retry once with a freshly issued pair instead of looping on 403.
+            tracing::debug!("cast: the lounge refused the kept screen; generating a fresh one");
+            screen = self.generate_screen_id().await?;
+            token = self.lounge_token(&screen.id).await?;
+            *self.screen.lock().unwrap() = Some(screen.clone());
+            rid = first_rid();
+            response = self.send_bind(&token.token, &screen, rid).await?;
+        }
         let status = response.status();
         if !status.is_success() {
             bail!("the lounge refused the screen ({status})");
@@ -448,6 +445,22 @@ impl Shared {
         });
         self.forward(messages);
         Ok(token.refresh)
+    }
+
+    async fn send_bind(&self, token: &str, screen: &Screen, rid: u32) -> Result<reqwest::Response> {
+        let mut query = self.common(token, screen);
+        query.push(("deviceInfo", device_info()));
+        query.push(("RID", rid.to_string()));
+        query.push(("CVER", "1".to_owned()));
+        let url = url::Url::parse_with_params(BIND, &query).context("bad bind URL")?;
+        self.http
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, FORM)
+            .body(form(&[("count", "0")]))
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+            .context("could not reach the lounge")
     }
 
     fn forward(&self, messages: Vec<Incoming>) {
