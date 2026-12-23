@@ -22,6 +22,7 @@ pub mod moods;
 pub mod paste_cookies;
 pub mod player_bar;
 pub mod playlist;
+pub(crate) mod playlist_search;
 pub mod releases;
 pub mod scrollbar;
 pub mod search;

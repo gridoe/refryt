@@ -49,8 +49,11 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
         // Breathing room between the header and the first row.
         ui.add_space(10.0);
         track_list(app, ui);
-        suggestions(app, ui);
-        related(app, ui);
+        // Under a filtered list they would read as more of its matches.
+        if !app.playlist_search.filtering() {
+            suggestions(app, ui);
+            related(app, ui);
+        }
     });
 }
 
@@ -220,7 +223,7 @@ fn suggestions(app: &mut App, ui: &mut egui::Ui) {
 /// last of them, rather than as a separate labelled row above the track list. Client-side
 /// only — the playlist endpoints take no sort of their own, see [`PlaylistSort`]'s own doc
 /// comment.
-fn sort_control(app: &mut App, ui: &mut egui::Ui, anchor: egui::Pos2) {
+fn sort_control(app: &mut App, ui: &mut egui::Ui, anchor: egui::Pos2) -> f32 {
     const OPTIONS: &[PlaylistSort] = &PlaylistSort::ALL;
     let rect = egui::Rect::from_min_size(anchor + egui::vec2(10.0, -15.0), egui::vec2(260.0, 30.0));
     let mut cui = ui.new_child(
@@ -259,7 +262,11 @@ fn sort_control(app: &mut App, ui: &mut egui::Ui, anchor: egui::Pos2) {
                 .color(app.palette.dim),
         );
     }
+    cui.min_rect().right()
 }
+
+/// Where the search's right edge sits, in from the card's: under the clock over the durations.
+const SEARCH_INSET: f32 = 11.0;
 
 fn header(app: &mut App, ui: &mut egui::Ui) {
     let signed_in = app.signed_in();
@@ -458,12 +465,17 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
             .unwrap_or_default();
         app.row_action(crate::ui::RowAction::PageShuffle(tracks));
     }
-    // A mix/radio playlist has no fixed track list to sort — see `Playlist::is_expanding`'s
-    // own doc comment — so the control simply doesn't render for one.
-    if let Some(anchor) = out.controls_end
-        && !is_expanding
-    {
-        sort_control(app, ui, anchor);
+    if let Some(anchor) = out.controls_end {
+        // A mix/radio playlist has no fixed track list to sort — see `Playlist::is_expanding`'s
+        // own doc comment — so the control simply doesn't render for one.
+        let used = if is_expanding {
+            anchor.x
+        } else {
+            sort_control(app, ui, anchor)
+        };
+        let right = ui.max_rect().right() - SEARCH_INSET;
+        app.playlist_search
+            .show(ui, &app.palette, right, anchor.y, right - used - 12.0);
     }
     if out.save
         && let Some(write) = write
@@ -528,14 +540,23 @@ fn track_list(app: &mut App, ui: &mut egui::Ui) {
     };
     // A mix has no fixed list to sort, so its labels are only text.
     let sortable = (!pl.is_expanding()).then_some(app.playlist_sort);
-    if !pl.tracks.is_empty() {
+    let filtering = app.playlist_search.filtering();
+    let shown = app
+        .playlist_search
+        .matches(&pl.tracks.items)
+        .map_or(pl.tracks.len(), <[usize]>::len);
+    if filtering {
+        search_status(app, ui, shown);
+    }
+    if shown > 0 {
         let clock = !(signed_in && widgets::shares_corner(ui.available_width()));
         if let Some(sort) = song_table::header(ui, &app.palette, sortable, clock) {
             app.sort_playlist(sort);
         }
     }
     let columns = song_table::columns(ui.available_width());
-    let movable = app.playlist_sort == PlaylistSort::Default;
+    // A drag between two matches would say nothing about the songs hidden between them.
+    let movable = app.playlist_sort == PlaylistSort::Default && !filtering;
     let clicked = {
         let App {
             palette,
@@ -546,6 +567,7 @@ fn track_list(app: &mut App, ui: &mut egui::Ui) {
             now,
             playlist,
             library,
+            playlist_search,
             ..
         } = app;
         let tracks: &[crate::model::Track] = playlist.as_ref().map(|p| &*p.tracks).unwrap_or(&[]);
@@ -559,15 +581,12 @@ fn track_list(app: &mut App, ui: &mut egui::Ui) {
             .as_ref()
             .is_some_and(|p| crate::model::is_liked_auto(&p.id));
         let playlists = &library.playlists.items;
-        crate::ui::spec_rows(
-            ui,
-            palette,
-            images,
-            backend,
-            stats,
-            liked,
-            tracks.len(),
-            |i| {
+        let hits = playlist_search.matches(tracks);
+        // A row's place in the playlist, which a search leaves gaps in.
+        let place = |k: usize| hits.map_or(k, |h| h[k]);
+        let mut outcome =
+            crate::ui::spec_rows(ui, palette, images, backend, stats, liked, shown, |k| {
+                let i = place(k);
                 let t = &tracks[i];
                 // Each track is from its own album, so the per-row cover stays.
                 let mut spec = crate::ui::track_spec(
@@ -588,11 +607,21 @@ fn track_list(app: &mut App, ui: &mut egui::Ui) {
                     movable,
                 });
                 spec
-            },
-        )
+            });
+        if let Some(ListClick::Row(k)) = outcome.click {
+            outcome.click = Some(ListClick::Row(place(k)));
+        }
+        outcome
     };
     // A long playlist arrives 100 tracks at a time; ask for the next when the viewport gets there.
-    if clicked.at_end {
+    // A search has to see all of it, so it asks on its own account and gives up on a failure
+    // rather than asking every frame.
+    let wanted = if filtering {
+        !app.playlist_search.failed && more_to_search(app)
+    } else {
+        clicked.at_end
+    };
+    if wanted {
         app.load_more_playlist();
     }
     if let Some((from, to)) = clicked.reorder {
@@ -610,6 +639,38 @@ fn track_list(app: &mut App, ui: &mut egui::Ui) {
     if let Some(action) = clicked.action {
         app.row_action(action);
     }
+}
+
+/// Whether pages of the playlist are still to come that a search should wait for. A radio
+/// mix never ends, so only what has arrived of one is searched.
+fn more_to_search(app: &App) -> bool {
+    app.playlist
+        .as_ref()
+        .is_some_and(|p| p.tracks.next.is_some() && !crate::model::is_radio_mix_id(&p.id))
+}
+
+/// What a search has to say for itself above its matches: that the list is still arriving, or
+/// that nothing answers it.
+fn search_status(app: &App, ui: &mut egui::Ui, shown: usize) {
+    let loaded = app.playlist.as_ref().map_or(0, |p| p.tracks.len());
+    let text = if more_to_search(app) && app.playlist_search.failed {
+        format!("Couldn't load the whole playlist. Searching the first {loaded} songs.")
+    } else if more_to_search(app) {
+        format!("Loading the rest of the playlist… ({loaded} loaded)")
+    } else if shown == 0 {
+        "No songs match your search.".to_owned()
+    } else {
+        return;
+    };
+    ui.horizontal(|ui| {
+        ui.add_space(crate::theme::ROW_LEFT_INSET);
+        ui.label(
+            egui::RichText::new(text)
+                .font(crate::theme::regular(12.0))
+                .color(app.palette.dim),
+        );
+    });
+    ui.add_space(6.0);
 }
 
 /// The playlist management modals — rename and delete-confirm — painted over everything.

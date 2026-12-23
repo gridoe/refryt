@@ -1785,6 +1785,8 @@ pub struct App {
     /// A sort was chosen before the playlist had fully loaded: the remaining pages are being
     /// fetched, and the sort applies once `tracks.next` goes `None`.
     pub(crate) playlist_sort_pending: bool,
+    /// "Search in playlist" for the open one.
+    pub(crate) playlist_search: crate::ui::playlist_search::Search,
     /// The track order YouTube actually served, by video id — captured the first time this
     /// playlist is sorted to anything other than [`PlaylistSort::Default`], since choosing
     /// Default again has to put it back and sorting in place is otherwise destructive. `None`
@@ -2403,6 +2405,7 @@ impl App {
             playlist_for: None,
             playlist_sort: PlaylistSort::default(),
             playlist_sort_pending: false,
+            playlist_search: Default::default(),
             playlist_original_order: None,
             artist_expand: None,
             artist_expand_loading: false,
@@ -4466,6 +4469,7 @@ impl App {
         self.playlist_sort = PlaylistSort::default();
         self.playlist_sort_pending = false;
         self.playlist_original_order = None;
+        self.playlist_search = Default::default();
         self.playlist_suggestions = None;
         self.playlist_suggestions_loading = false;
         self.playlist_related.clear();
@@ -5949,6 +5953,7 @@ impl App {
                     // The chain that was fetching the rest of the playlist to sort it broke —
                     // leave what's loaded in its current order rather than retrying forever.
                     self.playlist_sort_pending = false;
+                    self.playlist_search.failed = true;
                 }
                 Event::PlaylistMore { .. } | Event::PlaylistMoreFailed { .. } => {}
                 Event::PlaylistSuggestions { id, suggestions } if self.playlist_is_for(&id) => {
