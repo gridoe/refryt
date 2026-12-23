@@ -340,6 +340,9 @@ pub struct Settings {
     pub scroll_fades: bool,
     /// Minimal overlay scrollbars on scrollable panels. On by default.
     pub scrollbars: bool,
+    /// Turn off hover fades, page transitions, and other animations. Effective when either this
+    /// setting or the desktop's reduced-motion preference is on.
+    pub reduce_motion: bool,
     /// Colour an album or playlist header and the now-playing view from the cover: its main
     /// colour with the blurred cover in it. Off leaves the app's own colours.
     pub adaptive_art_color: bool,
@@ -472,6 +475,7 @@ impl Default for Settings {
             compositor_corners: false,
             scroll_fades: false,
             scrollbars: true,
+            reduce_motion: false,
             adaptive_art_color: true,
             listening_stats: true,
             seen_version: Some(env!("CARGO_PKG_VERSION").to_owned()),

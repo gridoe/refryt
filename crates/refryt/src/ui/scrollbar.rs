@@ -187,16 +187,15 @@ pub(crate) fn show<R>(
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    let reduce = crate::widgets::reduced_motion();
     let reveal = ctx.animate_bool_with_time(
         id.with("reveal"),
         card_hovered || held,
-        if reduce { 0.0 } else { REVEAL_SECS },
+        crate::widgets::anim_time(REVEAL_SECS),
     );
     let hover = ctx.animate_bool_with_time(
         id.with("hover"),
         bar_hovered || held,
-        if reduce { 0.0 } else { HOVER_SECS },
+        crate::widgets::anim_time(HOVER_SECS),
     );
     let alpha = if held {
         HELD_ALPHA

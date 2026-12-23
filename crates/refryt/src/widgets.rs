@@ -27,7 +27,7 @@ pub fn lit(ui: &Ui, response: &egui::Response) -> f32 {
 /// highlight would blink out as the pointer crossed them.
 pub fn fade(ui: &Ui, id: egui::Id, on: bool) -> f32 {
     ui.ctx()
-        .animate_bool_with_time(id, on, theme::HOVER_FADE_SECS)
+        .animate_bool_with_time(id, on, anim_time(theme::HOVER_FADE_SECS))
 }
 
 /// Whether the pointer is being held down on this control. Instant, not faded: a press should
@@ -1939,10 +1939,30 @@ pub(crate) fn track_ring_due(waited: std::time::Duration) -> Result<(), std::tim
 }
 
 /// Whether the desktop asks for less motion. Read once, at startup, by [`init_reduced_motion`].
-static REDUCED_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DESKTOP_REDUCED_MOTION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// Whether the user turned on Settings -> Appearance -> Reduce motion.
+static SETTING_REDUCED_MOTION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn effective_reduced_motion(desktop: bool, setting: bool) -> bool {
+    desktop || setting
+}
+
+pub(crate) fn set_reduced_motion(on: bool) {
+    SETTING_REDUCED_MOTION.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 
 pub(crate) fn reduced_motion() -> bool {
-    REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed)
+    effective_reduced_motion(
+        DESKTOP_REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed),
+        SETTING_REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Duration for a UI animation, or `0.0` (instant) while reduced motion is in force.
+pub(crate) fn anim_time(secs: f32) -> f32 {
+    if reduced_motion() { 0.0 } else { secs }
 }
 
 /// Read the desktop's "reduce animations" preference once: KDE's global animation speed set to
@@ -1964,9 +1984,9 @@ pub(crate) fn init_reduced_motion() {
         };
         let reduced = kde || gnome();
         if reduced {
-            tracing::info!("the desktop asks for less motion; skeletons stay still");
+            tracing::info!("the desktop asks for less motion; animations stay still");
         }
-        REDUCED_MOTION.store(reduced, std::sync::atomic::Ordering::Relaxed);
+        DESKTOP_REDUCED_MOTION.store(reduced, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -4769,7 +4789,7 @@ pub fn toggle_enabled(
     }
     let (rect, response) = ui.allocate_exact_size(vec2(40.0, 22.0), Sense::hover());
     if ui.is_rect_visible(rect) {
-        let t = ui.ctx().animate_bool_with_time(id, *on, 0.12);
+        let t = ui.ctx().animate_bool_with_time(id, *on, anim_time(0.12));
         let track = palette.glass(palette.surface.lerp_to_gamma(palette.dim, t * 0.5));
         ui.painter().rect_filled(rect, theme::pill(rect), track);
         let r = (rect.height() - 6.0) / 2.0;
@@ -4793,7 +4813,7 @@ pub fn toggle(ui: &mut Ui, palette: &Palette, id: egui::Id, on: &mut bool) -> eg
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if ui.is_rect_visible(rect) {
-        let t = ui.ctx().animate_bool_with_time(id, *on, 0.12);
+        let t = ui.ctx().animate_bool_with_time(id, *on, anim_time(0.12));
         let track = palette
             .glass(palette.surface_hover)
             .lerp_to_gamma(palette.accent, t);
@@ -5781,6 +5801,14 @@ mod tests {
         assert!(!kde_animations_off("[KDE]\nAnimationDurationFactor=0.5\n"));
         assert!(!kde_animations_off("[Other]\nAnimationDurationFactor=0\n"));
         assert!(!kde_animations_off(""));
+    }
+
+    #[test]
+    fn reduced_motion_ors_desktop_and_setting() {
+        assert!(!effective_reduced_motion(false, false));
+        assert!(effective_reduced_motion(true, false));
+        assert!(effective_reduced_motion(false, true));
+        assert!(effective_reduced_motion(true, true));
     }
 
     /// The ring turns once per period, eased: slow out of each start, fastest halfway, slow into

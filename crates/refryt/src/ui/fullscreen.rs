@@ -554,7 +554,7 @@ pub(crate) fn controls_visible(since_motion: Duration, paused: bool, hovering: b
 /// One frame of the glide toward `target`: closes a fixed share of the gap, so it eases out
 /// rather than stopping dead, and lands exactly once it is within a quarter of a point.
 pub(crate) fn ease(offset: f32, target: f32, dt: f32) -> f32 {
-    if (target - offset).abs() < 0.25 {
+    if widgets::reduced_motion() || (target - offset).abs() < 0.25 {
         return target;
     }
     offset + (target - offset) * (1.0 - (-dt * EASE_RATE).exp())
@@ -694,14 +694,20 @@ fn draw(app: &mut App, ui: &mut egui::Ui) {
     let missing = app.lyrics_missing();
     app.fs.exclusive = m.portrait || content_rect(screen, &m).width() < m.narrow;
     let (show_lyrics, show_queue) = app.fs.shown(!missing);
-    let lyrics_t = ctx.animate_bool_with_time(Id::new("fs-lyrics-t"), show_lyrics, 0.35);
+    let lyrics_t = ctx.animate_bool_with_time(
+        Id::new("fs-lyrics-t"),
+        show_lyrics,
+        widgets::anim_time(0.35),
+    );
     // Whether the cover shares the screen with anything (the words, or the queue where it
     // takes their place), as its own value: where the two take turns it stays put through the
     // swap. Taken from the two fades instead, it dipped while one ran out and the other in, and
     // the cover wobbled toward standing alone and back.
     let shares = show_lyrics || (app.fs.exclusive && show_queue);
-    let region_t = ctx.animate_bool_with_time(Id::new("fs-region-t"), shares, 0.35);
-    let queue_t = ctx.animate_bool_with_time(Id::new("fs-drawer"), show_queue, 0.28);
+    let region_t =
+        ctx.animate_bool_with_time(Id::new("fs-region-t"), shares, widgets::anim_time(0.35));
+    let queue_t =
+        ctx.animate_bool_with_time(Id::new("fs-drawer"), show_queue, widgets::anim_time(0.28));
     // Two arrangements, by the screen's shape. Landscape: the cover beside the lyrics, and with
     // the queue open the cover heads the queue in that same column ([`queue_layout`]), the lyrics
     // staying where they are. Portrait: the cover over the lyrics, the queue a sheet in their
@@ -877,7 +883,8 @@ fn draw(app: &mut App, ui: &mut egui::Ui) {
     let since = now.saturating_duration_since(app.fs.last_motion);
     let paused = app.player_state.paused || !app.playback_started;
     let visible = controls_visible(since, paused, hovering);
-    let alpha = ctx.animate_bool_with_time(Id::new("fs-controls"), visible, 0.25);
+    let alpha =
+        ctx.animate_bool_with_time(Id::new("fs-controls"), visible, widgets::anim_time(0.25));
     if visible && !paused && !hovering {
         ctx.request_repaint_after(HIDE_AFTER.saturating_sub(since) + Duration::from_millis(30));
     }
@@ -964,7 +971,7 @@ fn paint_cover(
     let shown = ctx.animate_bool_with_time(
         Id::new(("fs-cover", art_url)),
         large.is_some(),
-        COVER_FADE_SECS,
+        widgets::anim_time(COVER_FADE_SECS),
     );
     match (&stand_in, &large) {
         (Some(_), Some(large)) => {
@@ -1317,9 +1324,13 @@ fn tint_target(last: Option<Color32>, has_cover: bool, known: Option<Color32>) -
 /// instead of switching. No time at all when the view opens, which has nothing to wash from.
 fn animated(ctx: &egui::Context, tint: Color32, secs: f32) -> Color32 {
     let channel = |i: usize, v: u8| {
-        ctx.animate_value_with_time(Id::new(("fs-tint", i)), f32::from(v), secs)
-            .round()
-            .clamp(0.0, 255.0) as u8
+        ctx.animate_value_with_time(
+            Id::new(("fs-tint", i)),
+            f32::from(v),
+            widgets::anim_time(secs),
+        )
+        .round()
+        .clamp(0.0, 255.0) as u8
     };
     Color32::from_rgb(
         channel(0, tint.r()),
@@ -1472,7 +1483,7 @@ fn lyrics_column(app: &mut App, ui: &mut egui::Ui, m: &Metrics, rect: Rect, vide
     let arrived = ctx.animate_bool_with_time(
         Id::new(("fs-lyrics-arrive", video_id)),
         !app.lyrics_loading,
-        LYRICS_ARRIVE_SECS,
+        widgets::anim_time(LYRICS_ARRIVE_SECS),
     );
     if app.lyrics_loading {
         lyrics_skeleton(ui, &p, m, rect);
@@ -1704,7 +1715,8 @@ fn lyrics_column(app: &mut App, ui: &mut egui::Ui, m: &Metrics, rect: Rect, vide
             want = want.max(0.85);
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        let shown = ctx.animate_value_with_time(Id::new(("fs-lyric-a", i)), want, 0.28);
+        let shown =
+            ctx.animate_value_with_time(Id::new(("fs-lyric-a", i)), want, widgets::anim_time(0.28));
         painter.galley(line_rect.min, galley.clone(), p.text.gamma_multiply(shown));
         if let Some(roman) = &romans[i] {
             painter.galley(
