@@ -301,10 +301,16 @@ fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
 
 /// Whether `candidate` is a later version than `current`. Anything unparseable is not.
 pub fn newer(candidate: &str, current: &str) -> bool {
-    matches!(
-        (parse_version(candidate), parse_version(current)),
-        (Some(a), Some(b)) if a > b
-    )
+    // A pre-release comes before the release it is named for, and only ever as the build being
+    // updated: one is never offered.
+    let (current, pre) = match current.split_once('-') {
+        Some((release, _)) => (release, true),
+        None => (current, false),
+    };
+    match (parse_version(candidate), parse_version(current)) {
+        (Some(a), Some(b)) => a > b || (pre && a == b),
+        _ => false,
+    }
 }
 
 /// The checksum `sums` (`sha256sum`'s output) lists for `name`.
@@ -594,6 +600,10 @@ mod tests {
         assert!(!newer("0.1.11", "0.1.12"));
         assert!(!newer("0.1", "0.0.1"));
         assert!(!newer("0.1.13-rc1", "0.1.12"));
+        // From a pre-release, to its release and past it, but not back.
+        assert!(newer("0.4.0", "0.4.0-pre.1"));
+        assert!(newer("0.4.1", "0.4.0-pre.1"));
+        assert!(!newer("0.3.6", "0.4.0-pre.1"));
         assert!(!newer("0.1.13.1", "0.1.12"));
     }
 
