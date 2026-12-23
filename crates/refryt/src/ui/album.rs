@@ -38,7 +38,9 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
 
     let art = app.album.as_ref().and_then(|a| a.thumbnail.clone());
     let tint = crate::ui::header_tint(app, &ui.ctx().clone(), art.as_ref());
-    crate::ui::page_scroll(app, "album").show(ui, |ui| {
+    // Scrolled per album, so Back returns to where this one was left.
+    let salt = format!("album:{}", app.album_id().unwrap_or_default());
+    crate::ui::page_scroll(app, &salt).show(ui, |ui| {
         // The tint travels with the page: painted in scroll coordinates, it scrolls away
         // with the header instead of lingering as a background.
         let top = ui.cursor().min.y;

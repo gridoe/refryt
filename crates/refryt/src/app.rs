@@ -13,6 +13,7 @@ use crate::backend::{Backend, Event};
 use crate::chrome;
 use crate::images::Images;
 use crate::model::{Entry, LikeStatus, SearchResults, SearchScope, Track};
+use crate::page_cache::{self, Kept, KeptPlaylist, PageCache};
 use crate::player::{NowPlaying, Player};
 use crate::queue::{PlayQueue, Rewind, Slot};
 use crate::stats::Stats;
@@ -872,6 +873,26 @@ impl History {
         }
         self.cursor += 1;
         true
+    }
+}
+
+/// Every song on the kept pages, so a rating or a library change reaches them too.
+fn for_each_kept_track(kept: &mut PageCache, mut f: impl FnMut(&mut Track)) {
+    for artist in kept.artists.values_mut() {
+        artist.top_songs.iter_mut().for_each(&mut f);
+        for shelf in Arc::make_mut(&mut artist.shelves) {
+            shelf
+                .items
+                .iter_mut()
+                .filter_map(crate::model::Entry::track_mut)
+                .for_each(&mut f);
+        }
+    }
+    for album in kept.albums.values_mut() {
+        album.tracks.iter_mut().for_each(&mut f);
+    }
+    for page in kept.playlists.values_mut() {
+        page.playlist.tracks.items.iter_mut().for_each(&mut f);
     }
 }
 
@@ -1793,6 +1814,18 @@ pub struct App {
     pub(crate) playlist_suggestions: Option<crate::innertube::Suggestions>,
     /// "Related playlists" under someone else's playlist, from its extras continuation.
     pub(crate) playlist_related: Vec<crate::model::Shelf>,
+    /// Pages left lately; see [`crate::page_cache`].
+    kept: PageCache,
+    /// The [`Self::account_epoch`] each open page was asked for under, so one account's page is
+    /// never kept for the next.
+    artist_epoch: u64,
+    album_epoch: u64,
+    playlist_epoch: u64,
+    /// How the open playlist page stands, when it came from the cache.
+    playlist_kept: Kept,
+    /// The open playlist has had later pages loaded onto it.
+    playlist_paged: bool,
+    playlist_read_at: Instant,
     /// A Suggestions fetch — first or Refresh — is in flight.
     pub(crate) playlist_suggestions_loading: bool,
     pub(crate) playlist_error: Option<String>,
@@ -2428,6 +2461,13 @@ impl App {
             playlist_related: Vec::new(),
             playlist_error: None,
             playlist_for: None,
+            kept: PageCache::default(),
+            artist_epoch: 0,
+            album_epoch: 0,
+            playlist_epoch: 0,
+            playlist_kept: Kept::No,
+            playlist_paged: false,
+            playlist_read_at: Instant::now(),
             playlist_sort: PlaylistSort::default(),
             playlist_sort_pending: false,
             playlist_search: Default::default(),
@@ -2751,6 +2791,7 @@ impl App {
         self.cancel_account_fetches();
         self.playlist = None;
         self.playlist_for = None;
+        self.kept.clear();
         self.accounts.clear();
         // Local playlists are not tied to any YouTube account — they should survive an account
         // switch exactly like they survive sign-out.
@@ -4410,27 +4451,142 @@ impl App {
         if self.artist_for.as_deref() == Some(id.as_str()) {
             return;
         }
+        self.keep_artist();
         self.artist_plays = None;
         self.backend.count_artist_plays(id.clone());
-        self.artist = None;
+        self.artist = self.kept.artists.take(&id);
         self.artist_error = None;
-        self.artist_loading = true;
+        self.artist_loading = self.artist.is_none();
         self.artist_for = Some(id.clone());
+        self.artist_epoch = self.account_epoch;
         self.artist_expand = None;
         self.artist_expand_loading = false;
         self.artist_expand_error = None;
-        self.backend.fetch_artist(id);
+        match &self.artist {
+            None => self.backend.fetch_artist(id),
+            // Left before the fuller top songs landed: ask again.
+            Some(artist) if artist.top_songs.len() <= 5 => {
+                if let Some(playlist) = artist.top_songs_playlist.clone() {
+                    self.backend.fetch_playlist(playlist);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Put the artist page being replaced among the kept ones, if it arrived whole.
+    fn keep_artist(&mut self) {
+        if self.artist_epoch == self.account_epoch
+            && let (Some(id), Some(artist)) = (self.artist_for.take(), self.artist.take())
+        {
+            self.kept.artists.put(id, artist, 1);
+        }
+    }
+
+    fn keep_album(&mut self) {
+        if self.album_epoch == self.account_epoch
+            && let (Some(id), Some(album)) = (self.album_for.take(), self.album.take())
+        {
+            self.kept.albums.put(id, album, 1);
+        }
+    }
+
+    /// As [`Self::keep_album`], with what was done to the list. A local playlist is built fresh
+    /// each time and is not kept.
+    fn keep_playlist(&mut self) {
+        if self.playlist_epoch != self.account_epoch || self.playlist_loading {
+            return;
+        }
+        let (Some(id), Some(mut playlist)) = (self.playlist_for.take(), self.playlist.take())
+        else {
+            return;
+        };
+        if playlist.source == crate::model::PlaylistSource::Local {
+            return;
+        }
+        // A page still on its way is dropped once the playlist is not the open one.
+        playlist.tracks.loading = false;
+        let mut sort = self.playlist_sort;
+        if self.playlist_sort_pending {
+            // Still waiting on the rest, so nothing has been reordered yet.
+            sort = PlaylistSort::default();
+        }
+        let weight = playlist.tracks.items.len().max(1);
+        let kept = KeptPlaylist {
+            playlist,
+            sort,
+            original_order: self.playlist_original_order.take(),
+            suggestions: self.playlist_suggestions.take(),
+            related: std::mem::take(&mut self.playlist_related),
+            paged: self.playlist_paged,
+            read_at: self.playlist_read_at,
+        };
+        self.kept.playlists.put(id, kept, weight);
+    }
+
+    /// Show a kept playlist page at once, reading it again behind where that can't undo
+    /// anything on screen.
+    fn show_kept_playlist(&mut self, id: String, kept: KeptPlaylist) {
+        let reread = kept.can_reread(self.settings.playlist_default_sort);
+        let extras = kept.playlist.extras.clone();
+        let editable = kept.playlist.editable;
+        self.playlist_kept = if reread {
+            Kept::Rereading
+        } else {
+            Kept::Standing
+        };
+        self.playlist_sort = kept.sort;
+        self.playlist_original_order = kept.original_order;
+        self.playlist_suggestions = kept.suggestions;
+        self.playlist_related = kept.related;
+        self.playlist_paged = kept.paged;
+        self.playlist_read_at = kept.read_at;
+        self.playlist = Some(kept.playlist);
+        self.playlist_loading = false;
+        self.playlist_error = None;
+        if reread {
+            self.backend.fetch_playlist(id.clone());
+        } else if let Some(token) = extras {
+            // Left before what sits under the list had arrived.
+            if editable && self.playlist_suggestions.is_none() {
+                self.playlist_suggestions_loading = true;
+                self.backend.fetch_playlist_suggestions(id.clone(), token);
+            } else if !editable && self.playlist_related.is_empty() {
+                self.backend.fetch_playlist_related(id.clone(), token);
+            }
+        }
+        if self.edit_on_load.as_deref() == Some(id.as_str()) {
+            self.edit_on_load = None;
+            self.open_playlist_editor();
+        }
+    }
+
+    /// The open playlist was acted on: a read begun before that must not replace it.
+    fn playlist_touched(&mut self) {
+        if self.playlist_kept == Kept::Rereading {
+            self.playlist_kept = Kept::Standing;
+        }
+    }
+
+    /// A playlist changed: its kept copy is out of date.
+    fn playlist_changed(&mut self, id: &str) {
+        self.kept.forget_playlist(id);
+        self.playlist_touched();
     }
 
     fn load_album(&mut self, id: String) {
         if self.album_for.as_deref() == Some(id.as_str()) {
             return;
         }
-        self.album = None;
+        self.keep_album();
+        self.album = self.kept.albums.take(&id);
         self.album_error = None;
-        self.album_loading = true;
+        self.album_loading = self.album.is_none();
         self.album_for = Some(id.clone());
-        self.backend.fetch_album(id);
+        self.album_epoch = self.account_epoch;
+        if self.album.is_none() {
+            self.backend.fetch_album(id);
+        }
     }
 
     /// An album card's own play button: start playing it without navigating to its page —
@@ -4503,7 +4659,11 @@ impl App {
         if self.playlist_for.as_deref() == Some(id.as_str()) {
             return;
         }
+        self.keep_playlist();
         self.playlist_for = Some(id.clone());
+        self.playlist_epoch = self.account_epoch;
+        self.playlist_kept = Kept::No;
+        self.playlist_paged = false;
         // A new playlist starts back at its own order, not whatever the last one was sorted
         // to, and cancels any load-the-rest-then-sort chain that was still in flight.
         self.playlist_sort = PlaylistSort::default();
@@ -4527,6 +4687,14 @@ impl App {
                 self.edit_on_load = None;
                 self.open_playlist_editor();
             }
+            return;
+        }
+        // One that can't be read again behind itself is only good for a while.
+        let default_sort = self.settings.playlist_default_sort;
+        if let Some(kept) = self.kept.playlists.take(&id).filter(|kept| {
+            kept.can_reread(default_sort) || kept.read_at.elapsed() < page_cache::STANDS_FOR
+        }) {
+            self.show_kept_playlist(id, kept);
             return;
         }
         self.playlist = None;
@@ -4755,6 +4923,14 @@ impl App {
         self.artist_for.as_deref()
     }
 
+    pub(crate) fn album_id(&self) -> Option<&str> {
+        self.album_for.as_deref()
+    }
+
+    pub(crate) fn playlist_id(&self) -> Option<&str> {
+        self.playlist_for.as_deref()
+    }
+
     /// Remember that `id` is somebody's profile, before navigating to it.
     pub(crate) fn mark_profile(&mut self, id: &str) {
         self.profile_ids.insert(id.to_owned());
@@ -4912,6 +5088,7 @@ impl App {
     /// (see the `Event::PlaylistMore` handler).
     pub(crate) fn sort_playlist(&mut self, sort: PlaylistSort) {
         self.playlist_sort = sort;
+        self.playlist_touched();
         let Some(playlist) = self.playlist.as_mut() else {
             self.playlist_sort_pending = false;
             return;
@@ -4949,6 +5126,7 @@ impl App {
     /// Move a playlist's count by `delta` wherever it shows, at the moment an add or a removal is
     /// asked for rather than when YouTube confirms it: a refusal moves it back.
     fn bump_playlist_counts(&mut self, playlist_id: &str, delta: i64) {
+        self.playlist_changed(playlist_id);
         bump_counts_in(
             self.playlist.as_mut(),
             &mut self.library.playlists.items,
@@ -4958,6 +5136,7 @@ impl App {
     }
 
     fn note_saved_to_playlist(&mut self, playlist_id: &str, video_id: &str) {
+        self.playlist_changed(playlist_id);
         let bare = crate::model::bare_playlist_id;
         let open = self
             .playlist
@@ -5302,6 +5481,7 @@ impl App {
         playlist.tracks.loading = true;
         let id = playlist.id.clone();
         self.backend.fetch_playlist_more(id, token);
+        self.playlist_touched();
     }
 
     /// Ask for the next page of one library section, if there is one and none is in flight.
@@ -5929,8 +6109,20 @@ impl App {
                     }
                 }
 
+                // A kept page that is staying: this answer is for something else, a menu's
+                // prefetch or a read that was overtaken.
+                Event::PlaylistLoaded { id, playlist }
+                    if self.playlist_is_for(&id) && self.playlist_kept == Kept::Standing =>
+                {
+                    self.cache_rail_playlist(&id, &playlist);
+                }
                 Event::PlaylistLoaded { id, playlist } if self.playlist_is_for(&id) => {
                     self.playlist_loading = false;
+                    self.playlist_kept = Kept::No;
+                    self.playlist_paged = false;
+                    self.playlist_read_at = Instant::now();
+                    // Recorded again by the sort below, against the fresh list.
+                    self.playlist_original_order = None;
                     // Keep it for the rail's context menu too.
                     self.cache_rail_playlist(&id, &playlist);
                     // Suggestions only under your own lists, as on the site: a public playlist's
@@ -5953,7 +6145,12 @@ impl App {
                 }
                 // A further page of the open playlist, appended in order.
                 Event::PlaylistMore { id, page } if self.playlist_is_for(&id) => {
-                    if let Some(playlist) = self.playlist.as_mut() {
+                    // Only onto a list that is waiting for it: one asked before the page was
+                    // left and shown again from the cache would be appended twice.
+                    if let Some(playlist) = self.playlist.as_mut()
+                        && playlist.tracks.loading
+                    {
+                        self.playlist_paged = true;
                         let next = page.next;
                         playlist.tracks.extend(
                             page.items
@@ -6011,7 +6208,13 @@ impl App {
 
                 Event::PlaylistFailed { id, error } if self.playlist_is_for(&id) => {
                     self.playlist_loading = false;
-                    self.playlist_error = Some(error);
+                    // The kept copy is still there to look at.
+                    if self.playlist_kept == Kept::No {
+                        self.playlist_error = Some(error);
+                    } else {
+                        tracing::warn!(%id, %error, "could not read the playlist again");
+                        self.playlist_kept = Kept::Standing;
+                    }
                     self.page_action_failed(&id, "playlist");
                 }
                 // The open artist's own top-songs prefetch, not the playlist page: replace the
@@ -6512,6 +6715,7 @@ impl App {
                             // user can see, the same content.
                             if !was_checking {
                                 self.account_epoch += 1;
+                                self.kept.clear();
                                 self.clear_home();
                                 self.home_error = None;
                                 self.history_shelves = None;
@@ -6534,6 +6738,7 @@ impl App {
                         }
                         crate::auth::AuthState::SignedOut => {
                             self.account_epoch += 1;
+                            self.kept.clear();
                             self.premium = false;
                             // Session data, all of it: the channels belong to the account that
                             // just left, and the signed-out menu on Windows would otherwise
@@ -6925,6 +7130,7 @@ impl App {
                 }
                 Event::PlaylistLibraryChanged { id, saved } => {
                     tracing::debug!(%id, saved, "playlist library membership changed");
+                    self.playlist_changed(&id);
                     if !saved {
                         self.drop_playlist(&id);
                         self.toast("Removed from library");
@@ -6932,6 +7138,7 @@ impl App {
                 }
                 Event::PlaylistLibraryFailed { id, error } => {
                     tracing::warn!(%id, %error, "playlist library write refused");
+                    self.playlist_changed(&id);
                     self.toast_error(&failure_text("Could not update your library", &error));
                 }
                 Event::PageLibraryFailed {
@@ -6941,6 +7148,12 @@ impl App {
                 } => {
                     tracing::warn!(album, %error, "page library toggle refused; reverting");
                     self.set_page_library(album, previous);
+                    // It names no page, and the one asked about may have been left since.
+                    if album {
+                        self.kept.albums.clear();
+                    } else {
+                        self.kept.playlists.clear();
+                    }
                     self.toast_error(&failure_text("Could not update your library", &error));
                 }
                 Event::PlaylistBulkSaved {
@@ -7045,6 +7258,7 @@ impl App {
                     // id as already loading and would no-op.
                     tracing::warn!(%playlist_id, %error, "reorder refused; reloading");
                     self.toast_error(&failure_text("Could not reorder that playlist", &error));
+                    self.playlist_changed(&playlist_id);
                     if self.playlist.as_ref().is_some_and(|p| p.id == playlist_id) {
                         self.playlist = None;
                         self.playlist_for = None;
@@ -8059,6 +8273,9 @@ impl App {
 
     /// Paint a page header's library state at once; a refusal carries the previous state back.
     fn set_page_library(&mut self, album: bool, in_library: bool) {
+        if !album {
+            self.playlist_touched();
+        }
         if album {
             if let Some(a) = self.album.as_mut() {
                 a.in_library = in_library;
@@ -8166,6 +8383,14 @@ impl App {
         };
         mark(&mut self.results.items);
         self.for_each_feed_shelf_mut(|shelf| mark(&mut shelf.items));
+        for artist in self.kept.artists.values_mut() {
+            if artist.id == channel_id {
+                artist.actions.subscribed = Some(subscribed);
+            }
+            for shelf in Arc::make_mut(&mut artist.shelves) {
+                mark(&mut shelf.items);
+            }
+        }
     }
 
     /// Fetch the Explore feed once. Works signed out, so no auth gate.
@@ -8639,6 +8864,7 @@ impl App {
 
     /// Paint a playlist's new title on the open page and in the rail.
     fn set_playlist_title(&mut self, id: &str, title: String) {
+        self.playlist_changed(id);
         if let Some(pl) = self.playlist.as_mut()
             && pl.id == id
         {
@@ -8651,6 +8877,7 @@ impl App {
 
     /// Drop a playlist from the rail and the saved order (deleted or unsaved).
     fn drop_playlist(&mut self, id: &str) {
+        self.playlist_changed(id);
         self.library.playlists.items.retain(|p| p.id != id);
         self.settings.playlist_order.retain(|pid| pid != id);
         if let Err(e) = crate::settings::save(&self.settings) {
@@ -8964,6 +9191,7 @@ impl App {
     /// Set a track's library membership everywhere it appears. Same lists as
     /// [`Self::set_like`]: the toggle arrives optimistically and reverts on failure.
     fn set_library_state(&mut self, video_id: &str, in_library: bool) {
+        self.playlist_touched();
         let set = |t: &mut Track| {
             if t.video_id == video_id {
                 t.in_library = in_library;
@@ -8998,6 +9226,7 @@ impl App {
                 set(t);
             }
         }
+        for_each_kept_track(&mut self.kept, &set);
         for t in &mut self.library.songs.items {
             set(t);
         }
@@ -9027,6 +9256,7 @@ impl App {
     /// A refused removal cannot reconstruct the row — position, neighbours, continuation —
     /// so that case reloads the page instead of guessing.
     fn remove_playlist_row(&mut self, playlist_id: &str, video_id: &str) {
+        self.playlist_changed(playlist_id);
         if let Some(playlist) = self.playlist.as_mut()
             && playlist.id == playlist_id
         {
@@ -9043,6 +9273,7 @@ impl App {
     /// the moment the drag was released — this only ever runs the same frame that produced
     /// them, so nothing else has had a chance to change it first.
     pub(crate) fn reorder_playlist_track(&mut self, from: usize, to: usize) {
+        self.playlist_touched();
         let Some(playlist) = self.playlist.as_mut() else {
             return;
         };
@@ -9092,6 +9323,9 @@ impl App {
     /// The liked index moves with them: an artist page must count a song the moment it is liked,
     /// not at the next scan.
     fn set_like(&mut self, video_id: &str, like: LikeStatus) {
+        self.playlist_touched();
+        // Liked music gains or loses the song.
+        self.kept.playlists.forget(crate::model::is_liked_auto);
         let mut copy: Option<Track> = None;
         let mut set = |t: &mut Track| {
             if t.video_id == video_id {
@@ -9130,6 +9364,7 @@ impl App {
                 set(t);
             }
         }
+        for_each_kept_track(&mut self.kept, &mut set);
         for t in &mut self.library.songs.items {
             set(t);
         }

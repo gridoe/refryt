@@ -51,7 +51,9 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
 
-    crate::ui::page_scroll(app, "artist").show(ui, |ui| {
+    // Scrolled per artist, so Back returns to where this one was left.
+    let salt = format!("artist:{}", app.artist_id().unwrap_or_default());
+    crate::ui::page_scroll(app, &salt).show(ui, |ui| {
         header(app, ui);
         crate::ui::info_popup(app, ui);
         if app.artist.as_ref().is_some_and(|a| !a.top_songs.is_empty()) {

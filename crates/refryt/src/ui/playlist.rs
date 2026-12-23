@@ -39,7 +39,9 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
 
     let art = app.playlist.as_ref().and_then(|pl| pl.thumbnail.clone());
     let tint = crate::ui::header_tint(app, &ui.ctx().clone(), art.as_ref());
-    crate::ui::page_scroll(app, "playlist").show(ui, |ui| {
+    // Scrolled per playlist, so Back returns to where this one was left.
+    let salt = format!("playlist:{}", app.playlist_id().unwrap_or_default());
+    crate::ui::page_scroll(app, &salt).show(ui, |ui| {
         // The tint travels with the page: painted in scroll coordinates, it scrolls away
         // with the header instead of lingering as a background.
         let top = ui.cursor().min.y;
