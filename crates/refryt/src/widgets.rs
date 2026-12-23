@@ -956,8 +956,9 @@ pub struct TrackRow<'a> {
     /// A playlist this song can be added to with one press: a round + at the row's end, left of
     /// the duration. The Suggestions below your own playlist, as YouTube Music draws them.
     pub add_to: Option<&'a str>,
-    /// The playlist grid this row is set in: its album column. `None` in every other list.
-    pub(crate) cells: Option<crate::ui::song_table::Cells<'a>>,
+    /// A row of a playlist's compact view: one line, [`COMPACT_ROW_H`] tall, with the credits
+    /// after the title rather than under it.
+    pub compact: bool,
 }
 
 /// Paint a subtitle left to right, each linked piece getting its own hit area, and report the
@@ -2392,6 +2393,47 @@ pub fn skeleton_track_rows(ui: &mut Ui, palette: &Palette, n: usize, hide_art: b
     skeleton_list(ui, palette, n, true, hide_art);
 }
 
+/// Placeholders for a playlist's compact view: a bar for the title, one for the credits after it
+/// and one for the duration.
+pub fn skeleton_compact_rows(ui: &mut Ui, palette: &Palette, n: usize) {
+    let small = CornerRadius::same(theme::radii().small);
+    for i in 0..n {
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), COMPACT_ROW_H), Sense::hover());
+        if !ui.is_rect_visible(rect) {
+            continue;
+        }
+        let cy = rect.center().y;
+        // The row's number is known before its song is, so it is real.
+        if skeleton_visible(ui) {
+            ui.painter().text(
+                egui::pos2(
+                    rect.left() + theme::ROW_LEFT_INSET + theme::ROW_NUMBER_W
+                        - theme::ROW_NUMBER_GAP,
+                    cy,
+                ),
+                egui::Align2::RIGHT_CENTER,
+                (i + 1).to_string(),
+                theme::regular(12.0),
+                palette.dim,
+            );
+        }
+        let x = rect.left() + theme::ROW_LEFT_INSET + theme::ROW_NUMBER_W + 12.0;
+        let text_w = (rect.right() - 62.0 - x).max(40.0);
+        let (title_w, credit_w) = SKELETON_TEXT_WIDTHS[i % SKELETON_TEXT_WIDTHS.len()];
+        let title_w = (text_w * title_w).clamp(70.0, 260.0).min(text_w * 0.6);
+        let credit_w = (text_w * credit_w).clamp(50.0, 160.0).min(text_w * 0.3);
+        for (x, w, h) in [
+            (x, title_w, 10.0),
+            (x + title_w + COMPACT_GAP, credit_w, 8.0),
+            (rect.right() - 54.0, 34.0, 8.0),
+        ] {
+            let bar = Rect::from_min_size(egui::pos2(x, cy - h / 2.0), vec2(w, h));
+            skeleton_fill(ui, bar, small, palette);
+        }
+    }
+}
+
 fn skeleton_list(ui: &mut Ui, palette: &Palette, n: usize, numbered: bool, hide_art: bool) {
     for i in 0..n {
         let (rect, _) = ui.allocate_exact_size(
@@ -2631,12 +2673,7 @@ fn skeleton_card(ui: &mut Ui, palette: &Palette, width: f32, shape: ArtShape) {
 /// drawn: a ratable, signed-in row. A row with no rating (the queue) or no session has no thumbs
 /// to put there, so it keeps its duration at any width — see `track_row`'s own comment.
 fn corner_shares_duration(width: f32, show_rating: bool, has_menu: bool, signed_in: bool) -> bool {
-    shares_corner(width) && show_rating && has_menu && signed_in
-}
-
-/// Whether a row `width` wide has no room for the thumbs beside the duration.
-pub(crate) fn shares_corner(width: f32) -> bool {
-    width < 520.0
+    width < 520.0 && show_rating && has_menu && signed_in
 }
 
 /// The type label a mixed list's row carries ("Artist", "Playlist"): quiet, but readable.
@@ -2646,7 +2683,7 @@ fn badge_font() -> egui::FontId {
 
 /// A row this narrow (the open queue on a small window) shrinks its number column and cover so
 /// the title keeps some room.
-pub(crate) fn narrow_row(width: f32) -> bool {
+fn narrow_row(width: f32) -> bool {
     width < 340.0
 }
 
@@ -2659,6 +2696,9 @@ fn row_art_size(width: f32) -> f32 {
     }
 }
 
+/// The height of a playlist's rows in its compact view.
+pub const COMPACT_ROW_H: f32 = 34.0;
+
 /// A row's height. A tight row (the queue) is its cover plus [`theme::ROW_FILL_GAP_TIGHT`] above
 /// and below, so its hover fill hugs the cover and the songs sit closer together; every other row
 /// is [`theme::ROW_HEIGHT`]. The list's virtual layout reads this too, so the two agree.
@@ -2668,6 +2708,16 @@ pub fn row_height(tight: bool, width: f32) -> f32 {
     } else {
         theme::ROW_HEIGHT
     }
+}
+
+/// Between a compact row's title and the credits after it.
+const COMPACT_GAP: f32 = 10.0;
+
+/// The room a compact row's title gets of `room`, given what the title and the credits would take
+/// in full. Where both do not fit, the credits keep up to two fifths of it.
+fn compact_title_width(room: f32, title: f32, credits: f32) -> f32 {
+    let held = (credits + COMPACT_GAP).min(room * 0.4);
+    title.min((room - held).max(0.0))
 }
 
 /// A single track row: number (optional), art, title with an explicit badge, artist with play
@@ -2699,7 +2749,7 @@ pub fn track_row<'a>(ui: &mut Ui, palette: &Palette, row: TrackRow<'a>) -> RowCl
         show_rating,
         quiet_like,
         add_to,
-        cells,
+        compact,
     } = row;
     let mut link = None;
     // `click_and_drag`, not `click`: a row inside the open playlist's own editable track list
@@ -2707,13 +2757,12 @@ pub fn track_row<'a>(ui: &mut Ui, palette: &Palette, row: TrackRow<'a>) -> RowCl
     // start off this response). Harmless everywhere else — nothing reads it unless that row
     // came from an editable playlist, and egui only treats a press as a drag once the pointer
     // has actually moved, so an ordinary click is unaffected.
-    let compact = cells.is_some_and(|c| c.columns.compact);
     let (rect, response) = ui.allocate_exact_size(
         vec2(
             ui.available_width(),
             height.unwrap_or_else(|| {
                 if compact {
-                    crate::ui::song_table::COMPACT_ROW_H
+                    COMPACT_ROW_H
                 } else {
                     row_height(tight, ui.available_width())
                 }
@@ -2984,14 +3033,18 @@ pub fn track_row<'a>(ui: &mut Ui, palette: &Palette, row: TrackRow<'a>) -> RowCl
             );
             title_x += 19.0;
         }
-        // In a grid with columns of their own the title and credits stop short of them.
-        let album_column = cells.and_then(|c| c.columns.album.map(|span| (c, span)));
-        let artist_column = cells.and_then(|c| c.columns.artist.map(|span| (c, span)));
-        let column_end = cells
-            .filter(|c| c.columns.album.is_some() || c.columns.artist.is_some())
-            .map_or(rect.right(), |c| rect.left() + c.columns.title_end);
-        let text_right = (rect.right() - right_pad - duration_w - thumb_w).min(column_end);
+        let text_right = rect.right() - right_pad - duration_w - thumb_w;
         let text_w = (text_right - title_x).max(0.0);
+        // On one line the credits follow the title, and each gives the other room first where
+        // both do not fit.
+        let (title_w, credit_x) = if compact {
+            let title_full = text_width(ui, title, &theme::medium(theme::ROW_TITLE_PT)).ceil();
+            let credit_full = subtitle_width(ui, &subtitle, plays).ceil();
+            let title_w = compact_title_width(text_w, title_full, credit_full);
+            (title_w, title_x + title_w + COMPACT_GAP)
+        } else {
+            (text_w, text_x)
+        };
 
         let title_color = if active {
             palette.accent_text()
@@ -3014,7 +3067,7 @@ pub fn track_row<'a>(ui: &mut Ui, palette: &Palette, row: TrackRow<'a>) -> RowCl
             ui,
             palette,
             egui::pos2(title_x, rect.center().y - if compact { 0.0 } else { 9.5 }),
-            text_w,
+            title_w,
             &title_parts,
             None,
             ("ytm-row-title", id_salt),
@@ -3027,53 +3080,19 @@ pub fn track_row<'a>(ui: &mut Ui, palette: &Palette, row: TrackRow<'a>) -> RowCl
         // Subtitle pieces, laid out left to right so each linked piece gets its own hit area.
         // The play-count tail rides the same line and scrolls with it. The pair's ±9.5 split
         // (was ±9 at the old 13pt title) keeps the same gap between the two lines.
-        let sub_w = (text_right - text_x).max(0.0);
-        if !compact
-            && let Some(target) = paint_subtitle_marquee(
-                ui,
-                palette,
-                egui::pos2(text_x, rect.center().y + 9.5),
-                sub_w,
-                &subtitle,
-                plays,
-                ("ytm-row-link", id_salt),
-                over,
-                theme::regular(12.0),
-                palette.secondary,
-            )
-        {
-            link = Some(target);
-        }
-        if let Some((c, (x, end))) = artist_column
-            && let Some(target) = paint_subtitle_marquee(
-                ui,
-                palette,
-                egui::pos2(rect.left() + x, rect.center().y),
-                end - x,
-                &c.artist,
-                None,
-                ("ytm-row-artist", id_salt),
-                over,
-                theme::regular(12.0),
-                palette.secondary,
-            )
-        {
-            link = Some(target);
-        }
-        if let Some((c, (x, end))) = album_column
-            && let Some(target) = paint_subtitle_marquee(
-                ui,
-                palette,
-                egui::pos2(rect.left() + x, rect.center().y),
-                end - x,
-                &c.album,
-                None,
-                ("ytm-row-album", id_salt),
-                over,
-                theme::regular(12.0),
-                palette.secondary,
-            )
-        {
+        let sub_w = (text_right - credit_x).max(0.0);
+        if let Some(target) = paint_subtitle_marquee(
+            ui,
+            palette,
+            egui::pos2(credit_x, rect.center().y + if compact { 0.5 } else { 9.5 }),
+            sub_w,
+            &subtitle,
+            plays,
+            ("ytm-row-link", id_salt),
+            over,
+            theme::regular(12.0),
+            palette.secondary,
+        ) {
             link = Some(target);
         }
 
@@ -6125,6 +6144,16 @@ pub fn volume_slider(ui: &mut Ui, palette: &Palette, volume: f64, unmute_to: f64
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_compact_title_and_its_credits_share_the_line() {
+        // Both fit: the title takes what it needs, and the credits follow it.
+        assert_eq!(compact_title_width(400.0, 120.0, 80.0), 120.0);
+        // A long title leaves the credits what they need, up to two fifths of the line.
+        assert_eq!(compact_title_width(400.0, 900.0, 80.0), 400.0 - 90.0);
+        assert_eq!(compact_title_width(400.0, 900.0, 900.0), 240.0);
+        assert_eq!(compact_title_width(0.0, 900.0, 900.0), 0.0);
+    }
+
     /// A list scrolled a little is already transparent at its edge, over a short band; nothing
     /// hidden means no fade at all; a long way in, the band stops at its full size.
     #[test]
@@ -6985,7 +7014,7 @@ mod tests {
                         show_rating: false,
                         quiet_like: false,
                         add_to: None,
-                        cells: None,
+                        compact: false,
                     },
                 );
                 fired = hit.activate;
@@ -7216,7 +7245,7 @@ mod tests {
                         show_rating: false,
                         quiet_like: false,
                         add_to: None,
-                        cells: None,
+                        compact: false,
                     },
                 );
                 fired = hit.activate;
@@ -7352,7 +7381,7 @@ mod tests {
                         show_rating: false,
                         quiet_like: false,
                         add_to: None,
-                        cells: None,
+                        compact: false,
                     },
                 );
                 at = hit.response.rect.center();

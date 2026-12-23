@@ -6,7 +6,6 @@
 
 use crate::app::{App, PlaylistSort, Route};
 use crate::model::Playlist;
-use crate::ui::song_table::{self, Cells};
 use crate::ui::{ListClick, PAGE_ART_SIZE, failed};
 use crate::widgets;
 use crate::widgets::Hint;
@@ -26,7 +25,11 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
             },
         );
         ui.add_space(10.0);
-        song_table::skeleton(ui, &app.palette, 8, app.settings.playlist_compact);
+        if app.settings.playlist_compact {
+            widgets::skeleton_compact_rows(ui, &app.palette, 8);
+        } else {
+            widgets::skeleton_track_rows(ui, &app.palette, 8, false);
+        }
         return;
     }
     if let Some(err) = app.playlist_error.clone() {
@@ -203,7 +206,8 @@ fn suggestions(app: &mut App, ui: &mut egui::Ui) {
                     quiet_like: false,
                     like: t.like,
                     add_to,
-                    cells: None,
+                    compact: false,
+                    movable: true,
                 }
             },
         )
@@ -547,10 +551,7 @@ fn track_list(app: &mut App, ui: &mut egui::Ui) {
     let Some(pl) = app.playlist.as_ref() else {
         return;
     };
-    // A mix has no fixed list to sort, so its labels are only text.
-    let sortable = (!pl.is_expanding()).then_some(app.playlist_sort);
     let filtering = app.playlist_search.filtering();
-    let albums = song_table::has_albums(&pl.tracks.items);
     let shown = app
         .playlist_search
         .matches(&pl.tracks.items)
@@ -558,14 +559,7 @@ fn track_list(app: &mut App, ui: &mut egui::Ui) {
     if filtering {
         search_status(app, ui, shown);
     }
-    if shown > 0 {
-        let clock = !(signed_in && widgets::shares_corner(ui.available_width()));
-        let compact = app.settings.playlist_compact;
-        if let Some(sort) = song_table::header(ui, &app.palette, sortable, clock, compact, albums) {
-            app.sort_playlist(sort);
-        }
-    }
-    let columns = song_table::columns(ui.available_width(), app.settings.playlist_compact, albums);
+    let compact = app.settings.playlist_compact;
     // A drag between two matches would say nothing about the songs hidden between them.
     let movable = app.playlist_sort == PlaylistSort::Default && !filtering;
     let clicked = {
@@ -607,17 +601,13 @@ fn track_list(app: &mut App, ui: &mut egui::Ui) {
                     playlist_id,
                     playlists,
                     signed_in,
-                    // Where the album has a column it leaves the credits.
-                    columns.album.is_some(),
-                    columns.compact,
+                    // One line has the room for the artists only.
+                    compact,
+                    compact,
                     liked_music,
                 );
-                spec.cells = Some(Cells {
-                    columns,
-                    artist: song_table::artist_cell(t),
-                    album: song_table::album_cell(t),
-                    movable,
-                });
+                spec.compact = compact;
+                spec.movable = movable;
                 spec
             });
         if let Some(ListClick::Row(k)) = outcome.click {
