@@ -4475,6 +4475,67 @@ pub fn plain_dropdown(
     dropdown_popup(ui, palette, id, &response, current, &options)
 }
 
+/// Compact choice-dropdown metrics: shorter rows, smaller type, tight width, optional 13 pt glyph.
+const MENU_COMPACT_ROW: f32 = 26.0;
+const MENU_COMPACT_FONT: f32 = 12.0;
+const MENU_COMPACT_ICON: f32 = 13.0;
+const MENU_COMPACT_LABEL_X: f32 = 30.0;
+const MENU_COMPACT_INSET: f32 = 10.0;
+const MENU_COMPACT_TICK_W: f32 = 26.0;
+
+/// Width for a compact choice dropdown: its longest option plus leading column, tick, and frame.
+pub(crate) fn compact_dropdown_width(ui: &Ui, options: &[&str], has_leading: bool) -> f32 {
+    let font = theme::medium(MENU_COMPACT_FONT);
+    let widest = options
+        .iter()
+        .map(|o| text_width(ui, o, &font))
+        .fold(0.0_f32, f32::max);
+    let lead = if has_leading {
+        MENU_COMPACT_LABEL_X
+    } else {
+        MENU_COMPACT_INSET
+    };
+    (lead + widest.ceil() + MENU_COMPACT_TICK_W + 2.0 * 6.0 + 2.0).clamp(120.0, 260.0)
+}
+
+/// Leading glyph for known choice-dropdown labels, keeping option lists untouched in callers.
+fn choice_icon(label: &str) -> Option<Icon> {
+    match label {
+        "Latest" => Some(Icon::History),
+        "A–Z" | "Title A–Z" => Some(Icon::ArrowDownAZ),
+        "Z–A" | "Title Z–A" => Some(Icon::ArrowDownZA),
+        "Default" => Some(Icon::ListMusic),
+        "Reverse order" => Some(Icon::ArrowUpDown),
+        "Shortest first" | "Longest first" => Some(Icon::Timer),
+        "Account" => Some(Icon::CircleUser),
+        "On this computer" => Some(Icon::Laptop),
+        _ => None,
+    }
+}
+
+fn paint_compact_tick(ui: &Ui, rect: Rect, nudge: egui::Vec2, color: Color32) {
+    let c = rect.right_center() - vec2(13.0, 0.0) + nudge;
+    ui.painter().add(egui::Shape::line(
+        vec![
+            c + vec2(-4.0, 0.0),
+            c + vec2(-1.25, 2.75),
+            c + vec2(4.0, -2.75),
+        ],
+        egui::Stroke::new(COMPACT_STROKE, color),
+    ));
+}
+
+/// One row of a compact choice dropdown when a caller builds its own popup (`settings.rs`).
+pub(crate) fn compact_menu_item(
+    ui: &mut Ui,
+    palette: &Palette,
+    label: &str,
+    selected: bool,
+) -> egui::Response {
+    let icon = choice_icon(label);
+    text_dropdown_row(ui, palette, label, icon, icon.is_some(), selected, true)
+}
+
 fn dropdown_popup<S: Copy + Into<Option<Color32>>>(
     ui: &mut Ui,
     palette: &Palette,
@@ -4487,6 +4548,12 @@ fn dropdown_popup<S: Copy + Into<Option<Color32>>>(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
+    let labels: Vec<&str> = options.iter().map(|(_, l)| *l).collect();
+    let has_swatches = options.iter().any(|(s, _)| (*s).into().is_some());
+    let has_icons = !has_swatches && labels.iter().any(|l| choice_icon(l).is_some());
+    let has_leading = has_swatches || has_icons;
+    let width = compact_dropdown_width(ui, &labels, has_leading);
+
     let mut choice = None;
     let popup = egui::Popup::from_response(response)
         .id(id)
@@ -4494,7 +4561,7 @@ fn dropdown_popup<S: Copy + Into<Option<Color32>>>(
         .frame(menu_frame(ui, palette))
         .layout(egui::Layout::top_down_justified(egui::Align::Min))
         .align(egui::RectAlign::BOTTOM_START)
-        .width(DROPDOWN_WIDTH)
+        .width(width)
         .gap(4.0)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         // Toggle, like the page's ••• menu: the button opens from a primary click, and the
@@ -4510,8 +4577,17 @@ fn dropdown_popup<S: Copy + Into<Option<Color32>>>(
             .max_height(320.0)
             .show(mui, |mui| {
                 for (i, (swatch, label)) in options.iter().enumerate() {
-                    let row =
-                        dropdown_row(mui, palette, (*swatch).into(), label, current == *label);
+                    let swatch = (*swatch).into();
+                    let icon = if has_icons { choice_icon(label) } else { None };
+                    let row = dropdown_row(
+                        mui,
+                        palette,
+                        swatch,
+                        icon,
+                        has_leading,
+                        label,
+                        current == *label,
+                    );
                     if row.clicked() {
                         choice = Some(i);
                         mui.close();
@@ -4522,60 +4598,71 @@ fn dropdown_popup<S: Copy + Into<Option<Color32>>>(
     choice
 }
 
-/// One row inside a [`dropdown`]: a swatch dot, a label, and a tick on the choice in force.
+/// One row inside a [`dropdown`]: a swatch dot or 13 pt glyph, a 12 pt label, and an accent tick.
 fn dropdown_row(
     ui: &mut Ui,
     palette: &Palette,
     swatch: Option<Color32>,
+    icon: Option<Icon>,
+    has_leading: bool,
     label: &str,
     selected: bool,
 ) -> egui::Response {
-    let height = 32.0;
     let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+        ui.allocate_exact_size(vec2(ui.available_width(), MENU_COMPACT_ROW), Sense::click());
     if ui.is_rect_visible(rect) {
         let t = lit(ui, &response);
         if let Some(fill) = state_fill(ui, palette, &response) {
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(theme::radii().item), fill);
         }
-        let fg = mix(palette.secondary, palette.text, t);
+        let fg = mix(
+            if selected {
+                palette.text
+            } else {
+                palette.secondary
+            },
+            palette.text,
+            t,
+        );
         let nudge = press_offset(&response);
-        let text_x = match swatch {
-            Some(swatch) => {
-                ui.painter().circle_filled(
-                    rect.left_center() + vec2(18.0, 0.0) + nudge,
-                    4.5,
-                    swatch,
-                );
-                32.0
-            }
-            None => 14.0,
+        if let Some(swatch) = swatch {
+            ui.painter().circle_filled(
+                rect.left_center() + vec2(MENU_COMPACT_INSET + 6.5, 0.0) + nudge,
+                4.5,
+                swatch,
+            );
+        } else if let Some(icon) = icon {
+            icon.image(fg, MENU_COMPACT_ICON).paint_at(
+                ui,
+                Rect::from_center_size(
+                    rect.left_center()
+                        + vec2(MENU_COMPACT_INSET + MENU_COMPACT_ICON / 2.0, 0.0)
+                        + nudge,
+                    vec2(MENU_COMPACT_ICON, MENU_COMPACT_ICON),
+                ),
+            );
+        }
+        let text_x = if has_leading {
+            MENU_COMPACT_LABEL_X
+        } else {
+            MENU_COMPACT_INSET
         };
+        let font = theme::medium(MENU_COMPACT_FONT);
         crate::emoji::paint_line(
             ui,
             rect.left_center() + vec2(text_x, 0.0) + nudge,
             &truncate_to(
                 ui,
                 label,
-                theme::medium(13.0),
-                (rect.width() - text_x - 24.0).max(0.0),
+                font.clone(),
+                (rect.width() - text_x - if selected { MENU_COMPACT_TICK_W } else { 8.0 }).max(0.0),
             ),
-            theme::medium(13.0),
+            font,
             fg,
         );
         if selected {
-            // A drawn tick rather than "✓": whether a face serves U+2713 is a font question
-            // this need not ask, and two strokes are the mark everywhere else in the app too.
-            let c = rect.right_center() - vec2(14.0, 1.0) + nudge;
-            ui.painter().add(egui::Shape::line(
-                vec![
-                    c + vec2(-4.0, 0.0),
-                    c + vec2(-1.0, 3.0),
-                    c + vec2(4.0, -4.0),
-                ],
-                egui::Stroke::new(2.0, palette.accent),
-            ));
+            paint_compact_tick(ui, rect, nudge, palette.accent);
         }
         if response.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -4601,7 +4688,7 @@ pub fn icon_dropdown(
     // The size of the icons it stands beside — Shuffle, Mix — so the sort control never reads
     // as the small one of the row.
     let response = icon_button(ui, palette, icon, 20.0, active);
-    text_options(ui, palette, id, &response, current, options, false)
+    text_options(ui, palette, id, &response, current, options, true)
 }
 
 /// A dropdown triggered by its own current choice in quiet text with a chevron, for a line that
@@ -4709,13 +4796,9 @@ fn text_options(
     options: &[&str],
     compact: bool,
 ) -> Option<usize> {
+    let has_icons = options.iter().any(|l| choice_icon(l).is_some());
     let width = if compact {
-        let widest = options
-            .iter()
-            .map(|o| text_width(ui, o, &theme::medium(12.0)))
-            .fold(0.0, f32::max);
-        // The label's inset, the tick's room, and the frame's own margins.
-        (widest + 12.0 + 28.0 + 12.0).clamp(110.0, DROPDOWN_WIDTH)
+        compact_dropdown_width(ui, options, has_icons)
     } else {
         DROPDOWN_WIDTH
     };
@@ -4736,7 +4819,15 @@ fn text_options(
         });
     popup.show(|mui| {
         for (i, label) in options.iter().enumerate() {
-            let row = text_dropdown_row(mui, palette, label, current == *label, compact);
+            let row = text_dropdown_row(
+                mui,
+                palette,
+                label,
+                choice_icon(label),
+                has_icons,
+                current == *label,
+                compact,
+            );
             if row.clicked() {
                 choice = Some(i);
                 mui.close();
@@ -4746,17 +4837,26 @@ fn text_options(
     choice
 }
 
-/// One row inside an [`icon_dropdown`]: a label and a tick on the choice in force — no swatch,
-/// unlike [`dropdown_row`], since there is nothing here for a colour to mean.
+/// One row inside an [`icon_dropdown`] or [`text_dropdown`]: optional 13 pt glyph, label, and tick.
 fn text_dropdown_row(
     ui: &mut Ui,
     palette: &Palette,
     label: &str,
+    icon: Option<Icon>,
+    has_icons: bool,
     selected: bool,
     compact: bool,
 ) -> egui::Response {
     let (height, font, inset) = if compact {
-        (26.0, theme::medium(12.0), 12.0)
+        (
+            MENU_COMPACT_ROW,
+            theme::medium(MENU_COMPACT_FONT),
+            if has_icons {
+                MENU_COMPACT_LABEL_X
+            } else {
+                MENU_COMPACT_INSET
+            },
+        )
     } else {
         (32.0, theme::medium(13.0), 14.0)
     };
@@ -4768,8 +4868,27 @@ fn text_dropdown_row(
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(theme::radii().item), fill);
         }
-        let fg = mix(palette.secondary, palette.text, t);
+        let fg = mix(
+            if selected {
+                palette.text
+            } else {
+                palette.secondary
+            },
+            palette.text,
+            t,
+        );
         let nudge = press_offset(&response);
+        if compact && let Some(icon) = icon {
+            icon.image(fg, MENU_COMPACT_ICON).paint_at(
+                ui,
+                Rect::from_center_size(
+                    rect.left_center()
+                        + vec2(MENU_COMPACT_INSET + MENU_COMPACT_ICON / 2.0, 0.0)
+                        + nudge,
+                    vec2(MENU_COMPACT_ICON, MENU_COMPACT_ICON),
+                ),
+            );
+        }
         crate::emoji::paint_line(
             ui,
             rect.left_center() + vec2(inset, 0.0) + nudge,
@@ -4777,23 +4896,13 @@ fn text_dropdown_row(
                 ui,
                 label,
                 font.clone(),
-                (rect.width() - inset - 24.0).max(0.0),
+                (rect.width() - inset - if selected { MENU_COMPACT_TICK_W } else { 8.0 }).max(0.0),
             ),
             font,
             fg,
         );
         if selected && compact {
-            // Lucide's check, at the weight of the chevron that opened this menu: the 2pt tick
-            // below outweighed the compact menu's 12pt text.
-            let c = rect.right_center() - vec2(13.0, 0.0) + nudge;
-            ui.painter().add(egui::Shape::line(
-                vec![
-                    c + vec2(-4.0, 0.0),
-                    c + vec2(-1.25, 2.75),
-                    c + vec2(4.0, -2.75),
-                ],
-                egui::Stroke::new(COMPACT_STROKE, palette.accent),
-            ));
+            paint_compact_tick(ui, rect, nudge, palette.accent);
         } else if selected {
             // The same drawn tick `dropdown_row` uses, not "✓" — see its own comment for why.
             let c = rect.right_center() - vec2(14.0, 1.0) + nudge;

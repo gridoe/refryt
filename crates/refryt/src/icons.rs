@@ -19,6 +19,8 @@ macro_rules! icons {
 }
 
 icons! {
+    ArrowDownAZ => "arrow-down-a-z",
+    ArrowDownZA => "arrow-down-z-a",
     ArrowUpDown => "arrow-up-down",
     ChevronLeft => "chevron-left",
     ChevronRight => "chevron-right",
@@ -40,6 +42,7 @@ icons! {
     History => "history",
     House => "house",
     Info => "info",
+    Laptop => "laptop",
     Library => "library",
     Link => "link",
     ListPlus => "list-plus",
@@ -75,9 +78,11 @@ icons! {
     ThumbsDownFilled => "thumbs-down-filled",
     ThumbsUp => "thumbs-up",
     ThumbsUpFilled => "thumbs-up-filled",
+    Timer => "timer",
     Trash2 => "trash-2",
     TrendingDown => "trending-down",
     TrendingUp => "trending-up",
+    User => "user",
     Video => "video",
     Volume1 => "volume-1",
     Volume2 => "volume-2",
