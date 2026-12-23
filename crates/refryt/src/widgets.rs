@@ -266,6 +266,51 @@ pub fn icon_button(
     response
 }
 
+/// How long play/pause takes to spring in when it swaps.
+const GLYPH_POP_SECS: f32 = 0.16;
+/// How long the like thumb takes to swell and settle.
+const LIKE_POP_SECS: f32 = 0.30;
+
+fn ease_out_quint(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv * inv * inv
+}
+
+/// Scale factor for a glyph springing in when its state changes: 0.72 -> 1.0 on ease-out-quint.
+fn glyph_pop_scale(elapsed: f32) -> Option<f32> {
+    if elapsed < 0.0 || elapsed >= GLYPH_POP_SECS {
+        return None;
+    }
+    Some(0.72 + 0.28 * ease_out_quint(elapsed / GLYPH_POP_SECS))
+}
+
+/// Scale factor for a freshly liked thumb: quick swell past 1.0 and soft settle.
+fn like_pop_scale(elapsed: f32) -> Option<f32> {
+    if elapsed < 0.0 || elapsed >= LIKE_POP_SECS {
+        return None;
+    }
+    let t = (elapsed / LIKE_POP_SECS).clamp(0.0, 1.0);
+    let lean = 1.0 - (1.0 - t).powi(2);
+    Some(1.0 + 0.32 * (std::f32::consts::PI * lean).sin())
+}
+
+/// Track a state transition in egui temp data so an animation runs only after a live change,
+/// never on first render or after reduced motion turns it off.
+fn pop_elapsed(ctx: &egui::Context, id: egui::Id, state: bool) -> Option<f32> {
+    let now = ctx.input(|i| i.time);
+    let (prev, started): (Option<bool>, Option<f64>) =
+        ctx.data(|d| d.get_temp(id)).unwrap_or((None, None));
+    let next_started = if reduced_motion() {
+        None
+    } else if prev.is_some_and(|was| was != state) {
+        Some(now)
+    } else {
+        started
+    };
+    ctx.data_mut(|d| d.insert_temp(id, (Some(state), next_started)));
+    next_started.map(|at| (now - at) as f32)
+}
+
 /// The round accent play button in the player bar.
 pub fn play_button(ui: &mut Ui, palette: &Palette, playing: bool, diameter: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(diameter, diameter), Sense::click());
@@ -283,12 +328,17 @@ pub fn play_button(ui: &mut Ui, palette: &Palette, playing: bool, diameter: f32)
         let r = diameter / 2.0 * scale;
         ui.painter().circle_filled(rect.center(), r, fill);
 
+        let pop_scale =
+            pop_elapsed(ui.ctx(), response.id.with("play-pop"), playing).and_then(glyph_pop_scale);
+        if pop_scale.is_some() {
+            ui.ctx().request_repaint();
+        }
         let glyph = if playing {
             Icon::PauseFilled
         } else {
             Icon::PlayFilled
         };
-        let glyph_size = diameter * 0.44 * scale;
+        let glyph_size = diameter * 0.44 * scale * pop_scale.unwrap_or(1.0);
         // The play triangle's visual centre sits left of its bounding box, so nudge it right.
         let offset = if playing { 0.0 } else { glyph_size * 0.06 };
         glyph.image(palette.on_accent, glyph_size).paint_at(
@@ -528,7 +578,11 @@ pub fn paint_art(
     texture: Option<&egui::TextureHandle>,
     shape: ArtShape,
 ) {
-    paint_art_faded(ui, palette, rect, texture, shape, 1.0);
+    let shown = match texture {
+        Some(tex) if !reduced_motion() => crate::images::arrival_alpha(ui.ctx(), tex.id()),
+        _ => 1.0,
+    };
+    paint_art_faded(ui, palette, rect, texture, shape, shown);
 }
 
 /// A cover fading in over what is already in its slot, with no backing of its own.
@@ -5167,7 +5221,24 @@ pub fn rate_button(
         } else {
             mix(palette.dim, palette.text, t)
         };
-        let size = 16.0;
+        // Timed from the press rather than from `set` changing: the player bar's thumb outlives its
+        // song, so the next one arriving already liked would otherwise pop with nobody touching it.
+        let pressed_at = id.with("like-pop");
+        let now = ui.input(|i| i.time);
+        if up && !set && response.clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp(pressed_at, now));
+        }
+        let pop_scale = if up && set && !reduced_motion() {
+            ui.ctx()
+                .data(|d| d.get_temp::<f64>(pressed_at))
+                .and_then(|at| like_pop_scale((now - at) as f32))
+        } else {
+            None
+        };
+        if pop_scale.is_some() {
+            ui.ctx().request_repaint();
+        }
+        let size = 16.0 * pop_scale.unwrap_or(1.0);
         // The thumbs-down glyph hangs from its top edge; nudging it down centres the pair.
         let bias = if up { 0.0 } else { 1.0 };
         icon.image(fg, size).paint_at(
@@ -5809,6 +5880,22 @@ mod tests {
         assert!(effective_reduced_motion(true, false));
         assert!(effective_reduced_motion(false, true));
         assert!(effective_reduced_motion(true, true));
+    }
+
+    #[test]
+    fn play_and_like_pop_curves_settle_cleanly() {
+        let start = glyph_pop_scale(0.0).expect("glyph start");
+        assert!((start - 0.72).abs() < 1e-4);
+        assert!(glyph_pop_scale(GLYPH_POP_SECS * 0.5).expect("glyph mid") > 0.95);
+        assert_eq!(glyph_pop_scale(GLYPH_POP_SECS), None);
+
+        let like_start = like_pop_scale(0.0).expect("like start");
+        assert!((like_start - 1.0).abs() < 1e-4);
+        let peak = (0..30)
+            .filter_map(|i| like_pop_scale(i as f32 / 100.0))
+            .fold(1.0_f32, f32::max);
+        assert!(peak > 1.30, "expected swell past 1.30, got {peak}");
+        assert_eq!(like_pop_scale(LIKE_POP_SECS), None);
     }
 
     /// The ring turns once per period, eased: slow out of each start, fastest halfway, slow into
