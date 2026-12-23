@@ -63,7 +63,7 @@ pub fn sidebar(app: &mut App, ui: &mut egui::Ui) {
         }
     }
 
-    playlists(app, ui, rail);
+    playlists(app, ui, rail, card);
     // The card's rounded corners, over everything the rail drew: nav rows and playlist rows
     // both run to the card's top and bottom edges now.
     widgets::paint_corner_notches(ui, card, theme::CARD_INSET_X, &app.palette);
@@ -109,7 +109,7 @@ fn audio_warning(app: &mut App, ui: &mut egui::Ui, rail: bool) {
 /// as a nav item and once over chips that duplicated the page that item opens — and the chips now
 /// live on the Library page where they belong. No divider either; the card's own edge is the
 /// separation, which is what the divider was doing badly.
-fn playlists(app: &mut App, ui: &mut egui::Ui, rail: bool) {
+fn playlists(app: &mut App, ui: &mut egui::Ui, rail: bool, card: egui::Rect) {
     ui.add_space(14.0);
     if rail {
         // No heading to carry: just the + , centred over the covers.
@@ -139,7 +139,7 @@ fn playlists(app: &mut App, ui: &mut egui::Ui, rail: bool) {
     }
     ui.add_space(4.0);
     new_playlist_popup(app, ui);
-    rail_list(app, ui, rail);
+    rail_list(app, ui, rail, card);
 }
 
 /// A toggle: the popup is a window, and the same press must be able to dismiss it.
@@ -278,7 +278,7 @@ struct RailRow<'a> {
     shape: ArtShape,
 }
 
-fn rail_list(app: &mut App, ui: &mut egui::Ui, rail: bool) {
+fn rail_list(app: &mut App, ui: &mut egui::Ui, rail: bool, card: egui::Rect) {
     let count = app.library.playlists.len();
     if count == 0 {
         // No sentence fits in the icon rail, and an empty one says enough by being empty.
@@ -307,7 +307,7 @@ fn rail_list(app: &mut App, ui: &mut egui::Ui, rail: bool) {
     let mut reorder = None;
     let mut menu_action = None;
     let from = widgets::painted_so_far(ui);
-    let output = egui::ScrollArea::vertical()
+    let mut output = egui::ScrollArea::vertical()
         .id_salt("rail")
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -442,6 +442,15 @@ fn rail_list(app: &mut App, ui: &mut egui::Ui, rail: bool) {
             });
         });
     widgets::fade_scroll_edges(ui, from, &output, widgets::scroll_fade(&app.settings));
+    crate::ui::scrollbar::show(
+        ui,
+        &app.palette,
+        &mut output,
+        card,
+        theme::CARD_INSET_X,
+        false,
+        app.settings.scrollbars,
+    );
     if let Some((from, to)) = reorder {
         app.move_playlist(from, to);
     }

@@ -37,7 +37,7 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
         app.queue_scroll_reset = false;
     }
     let from = widgets::painted_so_far(ui);
-    let out = area.show(ui, |ui| {
+    let mut out = area.show(ui, |ui| {
         // The list runs to the card's top edge now; this is the header's own breathing room,
         // and it scrolls away with it — the same distance the content has from the sides.
         ui.add_space(8.0);
@@ -131,6 +131,15 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
     // drawer, which fades the whole panel itself: twice would double it.
     if !app.fs.open {
         widgets::fade_scroll_edges(ui, from, &out, widgets::scroll_fade(&app.settings));
+        crate::ui::scrollbar::show(
+            ui,
+            &app.palette,
+            &mut out,
+            card,
+            theme::CARD_INSET_X,
+            true,
+            app.settings.scrollbars,
+        );
     }
     // The card's rounded corners, over everything the queue drew: the list runs to the card's
     // top and bottom edges now.

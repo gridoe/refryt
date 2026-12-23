@@ -338,6 +338,8 @@ pub struct Settings {
     /// fullscreen player, which always fades). Off by default; it is worth most on a see-through
     /// window, where a list otherwise stops at a hard line over the desktop.
     pub scroll_fades: bool,
+    /// Minimal overlay scrollbars on scrollable panels. On by default.
+    pub scrollbars: bool,
     /// Colour an album or playlist header and the now-playing view from the cover: its main
     /// colour with the blurred cover in it. Off leaves the app's own colours.
     pub adaptive_art_color: bool,
@@ -469,6 +471,7 @@ impl Default for Settings {
             corners: crate::theme::Corners::default(),
             compositor_corners: false,
             scroll_fades: false,
+            scrollbars: true,
             adaptive_art_color: true,
             listening_stats: true,
             seen_version: Some(env!("CARGO_PKG_VERSION").to_owned()),

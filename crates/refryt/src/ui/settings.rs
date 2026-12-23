@@ -374,6 +374,7 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
     let mut corners = app.settings.corners;
     let mut compositor_corners = app.settings.compositor_corners;
     let mut scroll_fades = app.settings.scroll_fades;
+    let mut scrollbars = app.settings.scrollbars;
     widgets::setting_group(ui, &p, Some("Window"), |ui, g| {
         // A slider, not chips: transparency is a continuum, and four names only ever made
         // the setting look like a choice of four windows.
@@ -486,6 +487,15 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
             g,
             ui,
             &p,
+            "setting-scrollbars",
+            "Scrollbars",
+            "Minimal overlay scrollbars on scrollable panels.",
+            &mut scrollbars,
+        );
+        toggle_row(
+            g,
+            ui,
+            &p,
             "setting-adaptive-art-color",
             "Adaptive colour",
             "Tints album and playlist headers and now-playing to match the cover.",
@@ -505,6 +515,7 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
         s.corners = corners;
         s.compositor_corners = compositor_corners;
         s.scroll_fades = scroll_fades;
+        s.scrollbars = scrollbars;
     });
 }
 

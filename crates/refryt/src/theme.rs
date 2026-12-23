@@ -819,11 +819,12 @@ pub fn apply(ctx: &egui::Context, palette: &Palette) {
 
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 6.0);
-    // No scrollbars anywhere: floating so none is carved out of a list's width, allocating no
-    // width even while floating, and every opacity at zero so nothing paints in any state.
-    // Set on the style rather than per `ScrollArea`, so the ones egui builds inside its own
-    // popups are covered too and a scroll area added later cannot bring a bar back. Wheel,
-    // drag and keyboard scrolling are untouched — this hides the indicator, not the scrolling.
+    // Hide egui's own scrollbars everywhere: floating so none is carved out of a list's width,
+    // allocating no width even while floating, and every opacity at zero so nothing paints in any
+    // state. Set on the style rather than per `ScrollArea`, so popups are covered too and a scroll
+    // area added later cannot bring a stock bar back. Scrollable panels draw our own minimal
+    // overlay scrollbar afterwards (`ui::scrollbar`), after `fade_scroll_edges` so Scroll fades
+    // leave the bar untouched. Wheel, drag and keyboard scrolling stay as before.
     style.spacing.scroll.floating = true;
     style.spacing.scroll.bar_width = 0.0;
     style.spacing.scroll.floating_width = 0.0;

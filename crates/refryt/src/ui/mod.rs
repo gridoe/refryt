@@ -23,6 +23,7 @@ pub mod paste_cookies;
 pub mod player_bar;
 pub mod playlist;
 pub mod releases;
+pub mod scrollbar;
 pub mod search;
 pub mod settings;
 pub mod sidebar;
@@ -3175,11 +3176,17 @@ pub(crate) fn page_scroll(app: &mut crate::app::App, salt: &str) -> PageScroll {
     if let Some(offset) = app.autoscroll {
         area = area.vertical_scroll_offset(offset);
     }
-    PageScroll(area, widgets::scroll_fade(&app.settings))
+    PageScroll(
+        area,
+        widgets::scroll_fade(&app.settings),
+        app.palette,
+        app.settings.scrollbars,
+    )
 }
 
-/// A page's scroll area, from [`page_scroll`], and how far it fades at its ends.
-pub(crate) struct PageScroll(egui::ScrollArea, f32);
+/// A page's scroll area, from [`page_scroll`], how far it fades at its ends, and its overlay
+/// scrollbar settings.
+pub(crate) struct PageScroll(egui::ScrollArea, f32, theme::Palette, bool);
 
 impl PageScroll {
     /// Show the page in it, and fade it at an end with more page past that end: nothing at the
@@ -3190,8 +3197,27 @@ impl PageScroll {
         add_contents: impl FnOnce(&mut egui::Ui) -> R,
     ) -> egui::scroll_area::ScrollAreaOutput<R> {
         let from = widgets::painted_so_far(ui);
-        let output = self.0.show(ui, add_contents);
+        let mut output = self.0.show(ui, add_contents);
         widgets::fade_scroll_edges(ui, from, &output, self.1);
+        let hover_rect = egui::Rect::from_min_max(
+            egui::pos2(
+                output.inner_rect.left() - theme::PAGE_INSET_X,
+                output.inner_rect.top(),
+            ),
+            egui::pos2(
+                output.inner_rect.right() + theme::PAGE_INSET_X,
+                output.inner_rect.bottom(),
+            ),
+        );
+        scrollbar::show(
+            ui,
+            &self.2,
+            &mut output,
+            hover_rect,
+            theme::PAGE_INSET_X,
+            true,
+            self.3,
+        );
         output
     }
 }
