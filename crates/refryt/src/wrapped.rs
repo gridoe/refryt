@@ -630,8 +630,8 @@ fn decode_monochrome_icon(bytes: &[u8], size: u32, ink: Color) -> Option<Pixmap>
         }
         let luma = (0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2]))
             / 255.0;
-        // Bright gear body + play triangle sit above ~0.40; dark ring + inner disc below ~0.26.
-        let mask = ((luma - 0.27) / 0.14).clamp(0.0, 1.0);
+        // The gear's violet end, its darkest, is at 0.38; the ring and the inner disc are at 0.08.
+        let mask = ((luma - 0.14) / 0.18).clamp(0.0, 1.0);
         px[0] = ir;
         px[1] = ig;
         px[2] = ib;
@@ -987,6 +987,18 @@ mod tests {
                 assert_eq!((img.width(), img.height()), (CARD_W, CARD_H));
             }
         }
+    }
+
+    #[test]
+    fn the_stamp_keeps_the_whole_gear_solid_and_cuts_the_disc_away() {
+        let ink = Color::from_rgba8(255, 255, 255, 255);
+        let stamp = decode_monochrome_icon(APP_ICON_PNG, 128, ink).expect("decode the icon");
+        let alpha = |x, y| stamp.pixel(x, y).unwrap().alpha();
+        // The teal and violet teeth, the play button, then the dark disc above it.
+        assert_eq!(alpha(27, 27), 255);
+        assert_eq!(alpha(101, 101), 255);
+        assert_eq!(alpha(64, 64), 255);
+        assert_eq!(alpha(64, 40), 0);
     }
 
     #[test]
