@@ -2707,10 +2707,17 @@ pub fn track_row<'a>(ui: &mut Ui, palette: &Palette, row: TrackRow<'a>) -> RowCl
     // start off this response). Harmless everywhere else — nothing reads it unless that row
     // came from an editable playlist, and egui only treats a press as a drag once the pointer
     // has actually moved, so an ordinary click is unaffected.
+    let compact = cells.is_some_and(|c| c.columns.compact);
     let (rect, response) = ui.allocate_exact_size(
         vec2(
             ui.available_width(),
-            height.unwrap_or_else(|| row_height(tight, ui.available_width())),
+            height.unwrap_or_else(|| {
+                if compact {
+                    crate::ui::song_table::COMPACT_ROW_H
+                } else {
+                    row_height(tight, ui.available_width())
+                }
+            }),
         ),
         Sense::click_and_drag(),
     );
@@ -2957,8 +2964,10 @@ pub fn track_row<'a>(ui: &mut Ui, palette: &Palette, row: TrackRow<'a>) -> RowCl
         // Explicit badge first, at a fixed spot so the title never shifts when art loads.
         let mut title_x = text_x;
         if explicit {
+            // Beside the title, which sits mid-row when it is the only line.
+            let rise = if compact { 7.5 } else { 17.0 };
             let badge =
-                Rect::from_min_size(egui::pos2(text_x, rect.center().y - 17.0), vec2(15.0, 15.0));
+                Rect::from_min_size(egui::pos2(text_x, rect.center().y - rise), vec2(15.0, 15.0));
             ui.painter().rect(
                 badge,
                 CornerRadius::same(theme::radii().small),
@@ -2975,10 +2984,12 @@ pub fn track_row<'a>(ui: &mut Ui, palette: &Palette, row: TrackRow<'a>) -> RowCl
             );
             title_x += 19.0;
         }
-        // In a grid with an album column the title and credits stop short of it.
+        // In a grid with columns of their own the title and credits stop short of them.
         let album_column = cells.and_then(|c| c.columns.album.map(|span| (c, span)));
-        let column_end =
-            album_column.map_or(rect.right(), |(c, _)| rect.left() + c.columns.title_end);
+        let artist_column = cells.and_then(|c| c.columns.artist.map(|span| (c, span)));
+        let column_end = cells
+            .filter(|c| c.columns.album.is_some() || c.columns.artist.is_some())
+            .map_or(rect.right(), |c| rect.left() + c.columns.title_end);
         let text_right = (rect.right() - right_pad - duration_w - thumb_w).min(column_end);
         let text_w = (text_right - title_x).max(0.0);
 
@@ -3002,7 +3013,7 @@ pub fn track_row<'a>(ui: &mut Ui, palette: &Palette, row: TrackRow<'a>) -> RowCl
         if let Some(target) = paint_subtitle_marquee(
             ui,
             palette,
-            egui::pos2(title_x, rect.center().y - 9.5),
+            egui::pos2(title_x, rect.center().y - if compact { 0.0 } else { 9.5 }),
             text_w,
             &title_parts,
             None,
@@ -3017,18 +3028,36 @@ pub fn track_row<'a>(ui: &mut Ui, palette: &Palette, row: TrackRow<'a>) -> RowCl
         // The play-count tail rides the same line and scrolls with it. The pair's ±9.5 split
         // (was ±9 at the old 13pt title) keeps the same gap between the two lines.
         let sub_w = (text_right - text_x).max(0.0);
-        if let Some(target) = paint_subtitle_marquee(
-            ui,
-            palette,
-            egui::pos2(text_x, rect.center().y + 9.5),
-            sub_w,
-            &subtitle,
-            plays,
-            ("ytm-row-link", id_salt),
-            over,
-            theme::regular(12.0),
-            palette.secondary,
-        ) {
+        if !compact
+            && let Some(target) = paint_subtitle_marquee(
+                ui,
+                palette,
+                egui::pos2(text_x, rect.center().y + 9.5),
+                sub_w,
+                &subtitle,
+                plays,
+                ("ytm-row-link", id_salt),
+                over,
+                theme::regular(12.0),
+                palette.secondary,
+            )
+        {
+            link = Some(target);
+        }
+        if let Some((c, (x, end))) = artist_column
+            && let Some(target) = paint_subtitle_marquee(
+                ui,
+                palette,
+                egui::pos2(rect.left() + x, rect.center().y),
+                end - x,
+                &c.artist,
+                None,
+                ("ytm-row-artist", id_salt),
+                over,
+                theme::regular(12.0),
+                palette.secondary,
+            )
+        {
             link = Some(target);
         }
         if let Some((c, (x, end))) = album_column
@@ -4677,7 +4706,11 @@ fn choice_icon(label: &str) -> Option<Icon> {
         "Z–A" | "Title Z–A" => Some(Icon::ArrowDownZA),
         "Default" => Some(Icon::ListMusic),
         "Reverse order" => Some(Icon::ArrowUpDown),
+        "Artist A–Z" | "Artist Z–A" => Some(Icon::MicVocal),
+        "Album A–Z" | "Album Z–A" => Some(Icon::Disc3),
         "Shortest first" | "Longest first" => Some(Icon::Timer),
+        "List" => Some(Icon::List),
+        "Compact" => Some(Icon::AlignJustify),
         "Account" => Some(Icon::CircleUser),
         "On this computer" => Some(Icon::Laptop),
         _ => None,
@@ -4860,6 +4893,58 @@ pub fn icon_dropdown(
     // as the small one of the row.
     let response = icon_button(ui, palette, icon, 20.0, active);
     text_options(ui, palette, id, &response, current, options, true)
+}
+
+/// [`icon_dropdown`] with a second group under its choices, for how the list is drawn:
+/// `views`, of which `view` is in force. Returns the choice and the view clicked this frame.
+#[allow(clippy::too_many_arguments)]
+pub fn view_dropdown(
+    ui: &mut Ui,
+    palette: &Palette,
+    id: egui::Id,
+    icon: Icon,
+    current: &str,
+    options: &[&str],
+    views: &[&str],
+    view: usize,
+) -> (Option<usize>, Option<usize>) {
+    let response = icon_button(ui, palette, icon, 20.0, false);
+    let labels: Vec<&str> = options.iter().chain(views).copied().collect();
+    let has_icons = labels.iter().any(|l| choice_icon(l).is_some());
+    let width = compact_dropdown_width(ui, &labels, has_icons);
+    let row = |ui: &mut Ui, label: &str, chosen: bool| {
+        let glyph = choice_icon(label);
+        text_dropdown_row(ui, palette, label, glyph, has_icons, chosen, true).clicked()
+    };
+    let (mut choice, mut picked) = (None, None);
+    egui::Popup::from_response(&response)
+        .id(id)
+        .kind(egui::PopupKind::Menu)
+        .frame(menu_frame(ui, palette))
+        .layout(egui::Layout::top_down_justified(egui::Align::Min))
+        .align(egui::RectAlign::BOTTOM_END)
+        .width(width)
+        .gap(4.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .open_memory(response.clicked().then_some(egui::SetOpenCommand::Toggle))
+        .show(|mui| {
+            for (i, label) in options.iter().enumerate() {
+                if row(mui, label, current == *label) {
+                    choice = Some(i);
+                    mui.close();
+                }
+            }
+            if !options.is_empty() {
+                menu_divider(mui, palette);
+            }
+            for (i, label) in views.iter().enumerate() {
+                if row(mui, label, i == view) {
+                    picked = Some(i);
+                    mui.close();
+                }
+            }
+        });
+    (choice, picked)
 }
 
 /// A dropdown triggered by its own current choice in quiet text with a chevron, for a line that

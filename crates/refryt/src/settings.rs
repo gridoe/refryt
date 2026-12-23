@@ -444,6 +444,8 @@ pub struct Settings {
     /// The order a playlist opens in. `Default` is the playlist's own; `Reverse` puts the
     /// newest additions first. The page's sort menu still changes it for that visit.
     pub playlist_default_sort: crate::app::PlaylistSort,
+    /// Playlists as single-line rows without covers, with the artist in a column of its own.
+    pub playlist_compact: bool,
     /// The sidebar's width as last dragged, in points. `None` until it has been.
     pub sidebar_width: Option<f32>,
     /// The queue/lyrics panel's width as last dragged. Still capped by the window on the way in.
@@ -507,6 +509,7 @@ impl Default for Settings {
             lrclib_lyrics: None,
             local_folders: Vec::new(),
             playlist_default_sort: crate::app::PlaylistSort::Default,
+            playlist_compact: false,
             sidebar_width: None,
             panel_width: None,
             check_for_updates: true,

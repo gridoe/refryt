@@ -716,8 +716,8 @@ impl LibrarySort {
 
 /// Track ordering for a playlist page — unlike [`LibrarySort`], never a server param: YouTube's
 /// playlist endpoints (`Api::playlist`/`playlist_more`) take no sort at all, so every one of
-/// these is a client-side re-sort of the tracks already loaded. Title, album and duration — an
-/// "artist" order would need to pick one artist off a possibly-multi-artist credit, and "date
+/// these is a client-side re-sort of the tracks already loaded. An artist order goes by the
+/// whole credit, and "date
 /// added" isn't offered because `Track` carries no such timestamp. `Reverse` is the honest
 /// stand-in for that: YouTube serves an ordinary playlist oldest-added-first, so flipping the
 /// served order is a free "newest first" for those — but it is labelled as what it actually
@@ -731,6 +731,8 @@ pub enum PlaylistSort {
     Reverse,
     TitleAsc,
     TitleDesc,
+    ArtistAsc,
+    ArtistDesc,
     AlbumAsc,
     AlbumDesc,
     DurationAsc,
@@ -738,11 +740,13 @@ pub enum PlaylistSort {
 }
 
 impl PlaylistSort {
-    pub(crate) const ALL: [PlaylistSort; 8] = [
+    pub(crate) const ALL: [PlaylistSort; 10] = [
         PlaylistSort::Default,
         PlaylistSort::Reverse,
         PlaylistSort::TitleAsc,
         PlaylistSort::TitleDesc,
+        PlaylistSort::ArtistAsc,
+        PlaylistSort::ArtistDesc,
         PlaylistSort::AlbumAsc,
         PlaylistSort::AlbumDesc,
         PlaylistSort::DurationAsc,
@@ -755,6 +759,8 @@ impl PlaylistSort {
             PlaylistSort::Reverse => "Reverse order",
             PlaylistSort::TitleAsc => "Title A–Z",
             PlaylistSort::TitleDesc => "Title Z–A",
+            PlaylistSort::ArtistAsc => "Artist A–Z",
+            PlaylistSort::ArtistDesc => "Artist Z–A",
             PlaylistSort::AlbumAsc => "Album A–Z",
             PlaylistSort::AlbumDesc => "Album Z–A",
             PlaylistSort::DurationAsc => "Shortest first",
@@ -781,6 +787,10 @@ impl PlaylistSort {
             PlaylistSort::TitleDesc => {
                 tracks.sort_by_key(|t| std::cmp::Reverse(t.title.to_lowercase()))
             }
+            PlaylistSort::ArtistAsc => tracks.sort_by_cached_key(artist_key),
+            PlaylistSort::ArtistDesc => {
+                tracks.sort_by_cached_key(|t| std::cmp::Reverse(artist_key(t)))
+            }
             // Songs on no album (most videos) go last either way round.
             PlaylistSort::AlbumAsc => tracks.sort_by_cached_key(|t| {
                 (t.album.is_none(), t.album.as_deref().map(str::to_lowercase))
@@ -795,6 +805,12 @@ impl PlaylistSort {
             }
         }
     }
+}
+
+/// What an artist sort orders a song by: its whole credit, as the column shows it.
+fn artist_key(t: &crate::model::Track) -> String {
+    let names: Vec<&str> = t.artists.iter().map(|a| a.name.as_str()).collect();
+    names.join(", ").to_lowercase()
 }
 
 /// Browser-style navigation history.
