@@ -31,7 +31,7 @@ just appimage-install  # installs it to ~/.local/bin with a desktop launcher ent
 
 This bundles the release binary, every shared library short of glibc (`libmpv` included), a
 freshly-fetched `yt-dlp`, and the app icon into a single `dist/refryt-<version>-x86_64.AppImage`.
-Needs `python3` with Pillow and `curl`; no root required anywhere.
+Needs `python3` and `curl`; no root required anywhere.
 
 ## Linux: the Flatpak
 
@@ -160,10 +160,11 @@ bitmap strikes the emoji painter reads (`emoji.rs`) — Windows' own Segoe UI Em
 is copied from `assets/fonts` into the package (a native dev run finds the same file through the
 repository path compiled into `emoji.rs`).
 
-The `.exe` carries its own icon (`assets/icons/app/refryt.ico`, generated from the same master
-PNG the Linux icon set comes from) via `build.rs` + `embed-resource` — Windows-only, and gated
-on the actual cross-compile *target*, not the host running the build, which is what lets it
-stay a no-op on every other platform without a `cfg` that would just check the wrong thing.
+The `.exe` carries its own icon (`assets/icons/app/refryt.ico`, drawn by
+`scripts/make-icons.py` from the same SVGs as the Linux icon set) via `build.rs` +
+`embed-resource` — Windows-only, and gated on the actual cross-compile *target*, not the host
+running the build, which is what lets it stay a no-op on every other platform without a `cfg`
+that would just check the wrong thing.
 
 The installer is unsigned — nobody's bought a code-signing certificate for this project — so
 Windows' SmartScreen will warn on first run. That's expected, not a bug in the build.

@@ -30,18 +30,9 @@ if [ "$action" = install ]; then
     mkdir -p "$bin_dir" "$icon_dir" "$desktop_dir"
     install -m 755 "$image" "$bin_dir/refryt.AppImage"
 
-    # The preprocessed master, not the raw `logov1.png`: the raw source has an opaque black
-    # margin outside the rounded square, which the launcher then shows at every corner.
-    python3 - "$root/assets/icons/app/refryt-master.png" "$icon_dir" << 'EOF'
-import os, sys
-from PIL import Image
-logo, icon_dir = sys.argv[1], sys.argv[2]
-src = Image.open(logo).convert("RGBA")
-for s in (16, 32, 48, 64, 128, 256, 512):
-    d = os.path.join(icon_dir, f"{s}x{s}/apps")
-    os.makedirs(d, exist_ok=True)
-    src.resize((s, s), Image.LANCZOS).save(os.path.join(d, "refryt.png"))
-EOF
+    for s in 16 32 48 64 128 256 512; do
+        install -Dm644 "$root/assets/icons/app/refryt-$s.png" "$icon_dir/${s}x${s}/apps/refryt.png"
+    done
 
     cat > "$desktop_dir/refryt.desktop" <<EOF
 [Desktop Entry]

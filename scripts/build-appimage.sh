@@ -3,8 +3,8 @@
 # every shared library short of glibc — libmpv and its whole tail — bundled inside, so the
 # image runs on any machine with the same architecture and a close-enough glibc.
 #
-# Needs python3 with PIL (for the icon sizes) and curl (for the two tool AppImages, cached
-# under .appimage-tools). No root anywhere; both tools run --appimage-extract-and-run.
+# Needs python3 and curl (for the two tool AppImages, cached under .appimage-tools). No root
+# anywhere; both tools run --appimage-extract-and-run.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -38,21 +38,12 @@ trap 'rm -rf "$work"' EXIT
 appdir="$work/AppDir"
 mkdir -p "$appdir/usr/bin" "$appdir/usr/share/applications"
 
-echo "sizing the logo into the icon set"
-python3 - "$root" "$appdir" << 'EOF'
-import os, sys
-from PIL import Image
-root, appdir = sys.argv[1], sys.argv[2]
-# The preprocessed master, not `logov1.png`: the raw source has no alpha and an opaque black
-# margin outside the rounded square, which is exactly the black corner this once shipped.
-src = Image.open(os.path.join(root, "assets/icons/app/refryt-master.png")).convert("RGBA")
-base = os.path.join(appdir, "usr/share/icons/hicolor")
-for s in (16, 32, 48, 64, 128, 256, 512):
-    d = os.path.join(base, f"{s}x{s}/apps")
-    os.makedirs(d, exist_ok=True)
-    src.resize((s, s), Image.LANCZOS).save(os.path.join(d, "refryt.png"))
-src.resize((256, 256), Image.LANCZOS).save(os.path.join(appdir, "refryt.png"))
-EOF
+echo "copying the icon set"
+for s in 16 32 48 64 128 256 512; do
+    install -Dm644 "assets/icons/app/refryt-$s.png" \
+        "$appdir/usr/share/icons/hicolor/${s}x${s}/apps/refryt.png"
+done
+cp assets/icons/app/refryt-256.png "$appdir/refryt.png"
 
 cp target/release/refryt "$appdir/usr/bin/"
 cp assets/refryt.desktop "$appdir/usr/share/applications/"
