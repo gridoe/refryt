@@ -44,8 +44,9 @@ pub(crate) struct Columns {
 
 /// The columns of a row `width` wide: the title and the album at 6:4, or compact, the title,
 /// artist and album at 6:4:4. The album and then the artist drop away where they would be
-/// cramped.
-pub(crate) fn columns(width: f32, compact: bool) -> Columns {
+/// cramped, and there is no album column where next to no song has an album (`albums`
+/// off, see [`has_albums`]).
+pub(crate) fn columns(width: f32, compact: bool, albums: bool) -> Columns {
     let number_w = if widgets::narrow_row(width) {
         0.0
     } else {
@@ -59,9 +60,9 @@ pub(crate) fn columns(width: f32, compact: bool) -> Columns {
     // Where a column starting `parts` of `of` along the span falls.
     let at = |parts: f32, of: f32| title_x + span * parts / of;
     let (artist, album) = if !compact {
-        let album = (span >= ALBUM_MIN).then_some((at(6.0, 10.0), end - COL_GAP));
+        let album = (albums && span >= ALBUM_MIN).then_some((at(6.0, 10.0), end - COL_GAP));
         (None, album)
-    } else if span >= COMPACT_ALBUM_MIN {
+    } else if albums && span >= COMPACT_ALBUM_MIN {
         let artist = (at(6.0, 14.0), at(10.0, 14.0) - COL_GAP);
         (Some(artist), Some((at(10.0, 14.0), end - COL_GAP)))
     } else if span >= COMPACT_ARTIST_MIN {
@@ -79,6 +80,13 @@ pub(crate) fn columns(width: f32, compact: bool) -> Columns {
         artist,
         album,
     }
+}
+
+/// Whether enough of these songs have an album to give albums a column: one in ten. A chart of
+/// videos may have a single one among a hundred.
+pub(crate) fn has_albums(tracks: &[crate::model::Track]) -> bool {
+    let with = tracks.iter().filter(|t| t.album.is_some()).count();
+    with > 0 && with * 10 >= tracks.len()
 }
 
 /// What a row in the grid draws besides what every row does.
@@ -154,11 +162,12 @@ pub(crate) fn header(
     sort: Option<PlaylistSort>,
     clock: bool,
     compact: bool,
+    albums: bool,
 ) -> Option<PlaylistSort> {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, HEADER_H), egui::Sense::hover());
     ui.add_space(HEADER_GAP);
-    let cols = columns(width, compact);
+    let cols = columns(width, compact, albums);
     let cy = rect.center().y - 2.0;
     ui.painter().hline(
         rect.x_range(),
@@ -278,14 +287,14 @@ fn caret(ui: &egui::Ui, centre: egui::Pos2, up: bool, colour: egui::Color32) {
 pub(crate) fn skeleton(ui: &mut egui::Ui, palette: &Palette, rows: usize, compact: bool) {
     let width = ui.available_width();
     if widgets::skeleton_visible(ui) {
-        header(ui, palette, None, true, compact);
+        header(ui, palette, None, true, compact, true);
     } else {
         ui.allocate_exact_size(egui::vec2(width, HEADER_H), egui::Sense::hover());
         ui.add_space(HEADER_GAP);
     }
     let left = ui.cursor().left();
     let top = ui.cursor().top();
-    let cols = columns(width, compact);
+    let cols = columns(width, compact, true);
     let row_h = if compact {
         COMPACT_ROW_H
     } else {
@@ -334,17 +343,20 @@ mod tests {
 
     #[test]
     fn the_album_column_drops_away_as_the_row_narrows() {
-        let wide = columns(1000.0, false);
+        let wide = columns(1000.0, false, true);
         let (x, end) = wide.album.expect("an album column");
         assert!(wide.title_end < x && x < end && end <= 1000.0 - RIGHT_PAD - LAST_W);
-        assert!(columns(480.0, false).album.is_none());
-        assert!(columns(300.0, false).number_right.is_none());
+        assert!(columns(480.0, false, true).album.is_none());
+        assert!(columns(300.0, false, true).number_right.is_none());
+        // With no albums to show, the titles have the room.
+        let none = columns(1000.0, false, false);
+        assert!(none.album.is_none() && none.title_end > end);
     }
 
     #[test]
     fn compact_columns_drop_the_album_then_the_artist() {
         let shown = |width| {
-            let c = columns(width, true);
+            let c = columns(width, true, true);
             (c.artist.is_some(), c.album.is_some())
         };
         assert_eq!(shown(1000.0), (true, true));
@@ -391,8 +403,8 @@ mod tests {
             let mut asked = None;
             let mut out = ctx.run_ui(input, |ui| {
                 let top = ui.cursor().min;
-                let cols = columns(ui.available_width(), false);
-                asked = header(ui, &palette, Some(PlaylistSort::Default), true, false);
+                let cols = columns(ui.available_width(), false, true);
+                asked = header(ui, &palette, Some(PlaylistSort::Default), true, false, true);
                 at.set(top + egui::vec2(cols.art_x + 8.0, HEADER_H / 2.0 - 2.0));
             });
             out.textures_delta.clear();

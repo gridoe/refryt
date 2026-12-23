@@ -548,6 +548,7 @@ fn track_list(app: &mut App, ui: &mut egui::Ui) {
     // A mix has no fixed list to sort, so its labels are only text.
     let sortable = (!pl.is_expanding()).then_some(app.playlist_sort);
     let filtering = app.playlist_search.filtering();
+    let albums = song_table::has_albums(&pl.tracks.items);
     let shown = app
         .playlist_search
         .matches(&pl.tracks.items)
@@ -558,11 +559,11 @@ fn track_list(app: &mut App, ui: &mut egui::Ui) {
     if shown > 0 {
         let clock = !(signed_in && widgets::shares_corner(ui.available_width()));
         let compact = app.settings.playlist_compact;
-        if let Some(sort) = song_table::header(ui, &app.palette, sortable, clock, compact) {
+        if let Some(sort) = song_table::header(ui, &app.palette, sortable, clock, compact, albums) {
             app.sort_playlist(sort);
         }
     }
-    let columns = song_table::columns(ui.available_width(), app.settings.playlist_compact);
+    let columns = song_table::columns(ui.available_width(), app.settings.playlist_compact, albums);
     // A drag between two matches would say nothing about the songs hidden between them.
     let movable = app.playlist_sort == PlaylistSort::Default && !filtering;
     let clicked = {
