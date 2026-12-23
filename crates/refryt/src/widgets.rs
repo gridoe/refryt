@@ -6055,6 +6055,9 @@ pub fn slider(
     response
 }
 
+/// Between the volume slider and its mute button: tight, since the icon belongs to the slider.
+pub const VOLUME_GAP: f32 = 2.0;
+
 pub fn volume_slider(ui: &mut Ui, palette: &Palette, volume: f64, unmute_to: f64) -> Option<f64> {
     let icon = match volume {
         v if v <= 0.5 => Icon::VolumeX,
@@ -6063,7 +6066,9 @@ pub fn volume_slider(ui: &mut Ui, palette: &Palette, volume: f64, unmute_to: f64
     };
 
     let width = 76.0;
+    let spacing = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, VOLUME_GAP);
     let (track_rect, response) = ui.allocate_exact_size(vec2(width, 24.0), Sense::click_and_drag());
+    ui.spacing_mut().item_spacing.x = spacing;
     let bar = Rect::from_center_size(track_rect.center(), vec2(width, 4.0));
 
     let fraction = (volume / 100.0).clamp(0.0, 1.0) as f32;

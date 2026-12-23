@@ -29,10 +29,19 @@ const TRANSPORT_ICON_BOX: f32 = 16.0 + 14.0;
 /// than leaving it 6 pt high, as the old −12/+16 did.
 const TRANSPORT_DY: f32 = -6.0;
 const SEEK_DY: f32 = 22.0;
-/// The right-hand control cluster, pinned to the window's edge: the 14pt inset, the volume
-/// slider, Queue, Lyrics and the video toggle, with their separations. The seek bar's duration
-/// label must clear this, or a narrow window paints the video toggle over the number.
-const CONTROL_CLUSTER_W: f32 = 14.0 + 76.0 + 8.0 + 30.0 + 8.0 + 30.0 + 8.0 + 30.0;
+/// Between the buttons beside the volume.
+const SIDE_GAP: f32 = 6.0;
+/// Each button packed left of the mute button: its gap and itself.
+const SIDE_BUTTON_W: f32 = SIDE_GAP + 30.0;
+
+/// The right-hand control cluster, pinned to the window's edge: the volume, then Queue, Lyrics
+/// and the video toggle, and the sleep timer while one runs. The seek bar's duration label must
+/// clear this, or a narrow window paints a button over the number. The video toggle's room is
+/// kept without it, so the seek bar holds still from one song to the next.
+fn cluster_width(timer: bool) -> f32 {
+    let buttons = if timer { 4.0 } else { 3.0 };
+    COMPACT_CLUSTER_W + buttons * SIDE_BUTTON_W
+}
 
 /// The least room the full layout must leave the title and credits, or the bar goes compact:
 /// past this the window-centred transport, the seek bar with its labels and the right-hand
@@ -42,7 +51,7 @@ const CONTROL_CLUSTER_W: f32 = 14.0 + 76.0 + 8.0 + 30.0 + 8.0 + 30.0 + 8.0 + 30.
 /// and repeat to their shortcuts (Ctrl+S, Ctrl+R) and the fullscreen player.
 const FULL_FIELD_MIN: f32 = 80.0;
 /// The compact bar's right-hand cluster: the inset and the volume slider with its mute icon.
-const COMPACT_CLUSTER_W: f32 = 14.0 + 76.0 + 8.0 + 30.0;
+const COMPACT_CLUSTER_W: f32 = 14.0 + 76.0 + widgets::VOLUME_GAP + 30.0;
 
 /// The seek bar's width: grows with the window from the transport's own width up to 420pt,
 /// and never so wide that the duration label hanging right of it reaches the control cluster.
@@ -62,9 +71,9 @@ fn seek_width(width: f32, cluster_left: f32, total_w: f32, center_x: f32) -> f32
 /// How wide the title and credits field is in the full layout of a bar `width` wide: from the
 /// cover to the transport, or to the elapsed label hanging left of the seek bar, whichever is
 /// nearer, less the thumbs. The same clearances `player_bar` lays the full bar out with.
-fn full_field_w(width: f32, thumbs_w: f32, total_w: f32) -> f32 {
+fn full_field_w(width: f32, thumbs_w: f32, total_w: f32, cluster_w: f32) -> f32 {
     let center = width / 2.0;
-    let bar_w = seek_width(width, width - CONTROL_CLUSTER_W, total_w, center);
+    let bar_w = seek_width(width, width - cluster_w, total_w, center);
     let title_x = 14.0 + BAR_ART_PT + 12.0;
     (center - TRANSPORT_W / 2.0 - 8.0).min(center - bar_w / 2.0 - 10.0 - total_w - 22.0)
         - thumbs_w
@@ -141,7 +150,8 @@ pub fn player_bar(app: &mut App, ui: &mut egui::Ui) {
         &widgets::fmt_duration(state.duration as u64),
         &theme::regular(11.0),
     );
-    let compact = full_field_w(rect.width(), thumbs_w, total_w) < FULL_FIELD_MIN;
+    let full_cluster_w = cluster_width(app.sleep_timer.is_active());
+    let compact = full_field_w(rect.width(), thumbs_w, total_w, full_cluster_w) < FULL_FIELD_MIN;
     // The transport row's own width — 30 pt icon buttons around the 40 pt play button and the
     // gaps between: four icons in full, two compact (no shuffle or repeat).
     let icons = if compact { 2.0 } else { 4.0 };
@@ -149,7 +159,7 @@ pub fn player_bar(app: &mut App, ui: &mut egui::Ui) {
     let cluster_w = if compact {
         COMPACT_CLUSTER_W
     } else {
-        CONTROL_CLUSTER_W
+        full_cluster_w
     };
     // Full, the transport is centred on the window; compact, it sits against the volume, which
     // leaves the title all the room to its left.
@@ -170,7 +180,7 @@ pub fn player_bar(app: &mut App, ui: &mut egui::Ui) {
     } else {
         let bar_w = seek_width(
             rect.width(),
-            rect.right() - CONTROL_CLUSTER_W,
+            rect.right() - full_cluster_w,
             total_w,
             rect.center().x,
         );
@@ -478,6 +488,7 @@ pub fn player_bar(app: &mut App, ui: &mut egui::Ui) {
     );
     // `vui` packs right-to-left, so whatever is added first ends up closest to the window's
     // edge: the volume slider goes first to sit rightmost, with Queue and Lyrics to its left.
+    vui.spacing_mut().item_spacing.x = 0.0;
     vui.add_space(14.0);
     // The user's volume, not `player.volume()`: the Audio normaliser folds the track's gain into
     // the live value.
@@ -492,14 +503,14 @@ pub fn player_bar(app: &mut App, ui: &mut egui::Ui) {
         .ctx()
         .input(|i| i.raw.screen_rect.map_or(0.0, |r| r.width()));
     if !compact && theme::right_panel_fits(screen_w) {
-        vui.add_space(8.0);
+        vui.add_space(SIDE_GAP);
         if widgets::icon_button(&mut vui, &p, Icon::ListMusic, 16.0, app.upnext_open)
             .hint(crate::ui::tips::QUEUE)
             .clicked()
         {
             app.upnext_open = !app.upnext_open;
         }
-        vui.add_space(8.0);
+        vui.add_space(SIDE_GAP);
         if widgets::icon_button(&mut vui, &p, Icon::MicVocal, 16.0, app.lyrics_open)
             .hint(crate::ui::tips::LYRICS)
             .clicked()
@@ -509,7 +520,7 @@ pub fn player_bar(app: &mut App, ui: &mut egui::Ui) {
     }
     // The video view, further left still, and only when the track actually has one.
     if !compact && app.now.track.as_ref().is_some_and(|t| t.wide) {
-        vui.add_space(8.0);
+        vui.add_space(SIDE_GAP);
         if widgets::icon_button(&mut vui, &p, Icon::Video, 16.0, app.video_open)
             .hint(crate::ui::tips::video(app.video_open))
             .clicked()
@@ -520,7 +531,7 @@ pub fn player_bar(app: &mut App, ui: &mut egui::Ui) {
     // Quiet indicator when a sleep timer is running; hint shows the time left (or end of song)
     // and clicking opens the timer choices so it can be changed or turned off in one click.
     if !compact && app.sleep_timer.is_active() {
-        vui.add_space(8.0);
+        vui.add_space(SIDE_GAP);
         let tip = app.sleep_timer.hint(std::time::SystemTime::now());
         let timer_btn = widgets::icon_button(&mut vui, &p, Icon::Timer, 16.0, true).hint(&tip);
         let sleep_action = egui::Popup::new(
@@ -574,25 +585,25 @@ mod tests {
     #[test]
     fn the_seek_bar_shrinks_before_its_label_reaches_the_controls() {
         // 1100pt window: half less 250 is 300, under the cap and the cluster.
-        let wide = seek_width(1100.0, 1100.0 - 14.0 - CONTROL_CLUSTER_W, 30.0, 550.0);
+        let wide = seek_width(1100.0, 1100.0 - 14.0 - cluster_width(false), 30.0, 550.0);
         assert!((wide - 300.0).abs() < 0.01, "{wide}");
         // A maximised 1920pt window reaches the cap.
-        let full = seek_width(1920.0, 1920.0 - 14.0 - CONTROL_CLUSTER_W, 30.0, 960.0);
+        let full = seek_width(1920.0, 1920.0 - 14.0 - cluster_width(false), 30.0, 960.0);
         assert!((full - 420.0).abs() < 0.01, "{full}");
 
         // 760pt window with a long duration: the cluster is the binding limit.
-        let narrow = seek_width(760.0, 760.0 - 14.0 - CONTROL_CLUSTER_W, 45.0, 380.0);
+        let narrow = seek_width(760.0, 760.0 - 14.0 - cluster_width(false), 45.0, 380.0);
         assert!(narrow < TRANSPORT_W, "{narrow}");
         // The label's right edge — half the bar, the 10pt offset and its own width — clears
         // the cluster with the 6pt gap intact.
         let label_right = 380.0 + narrow / 2.0 + 10.0 + 45.0;
-        let cluster_left = 760.0 - 14.0 - CONTROL_CLUSTER_W;
+        let cluster_left = 760.0 - 14.0 - cluster_width(false);
         assert!(label_right <= cluster_left - 6.0 + 0.01, "{label_right}");
 
         // A window narrower than the controls can afford: the bar collapses rather than
         // painting under them.
         assert_eq!(
-            seek_width(400.0, 400.0 - 14.0 - CONTROL_CLUSTER_W, 30.0, 200.0),
+            seek_width(400.0, 400.0 - 14.0 - cluster_width(false), 30.0, 200.0),
             0.0
         );
     }
@@ -605,17 +616,17 @@ mod tests {
         let bar = |window: f32| window - 2.0 * (theme::GUTTER + 6.0);
         for window in [540.0, 760.0] {
             assert!(
-                full_field_w(bar(window), 72.0, 30.0) < FULL_FIELD_MIN,
+                full_field_w(bar(window), 72.0, 30.0, cluster_width(false)) < FULL_FIELD_MIN,
                 "{window}"
             );
         }
         for window in [900.0, 1100.0, 1920.0] {
             assert!(
-                full_field_w(bar(window), 72.0, 30.0) >= FULL_FIELD_MIN,
+                full_field_w(bar(window), 72.0, 30.0, cluster_width(false)) >= FULL_FIELD_MIN,
                 "{window}"
             );
         }
         // Signed out, no thumbs: the title keeps their room and the bar stays full for longer.
-        assert!(full_field_w(bar(760.0), 0.0, 30.0) >= FULL_FIELD_MIN);
+        assert!(full_field_w(bar(760.0), 0.0, 30.0, cluster_width(false)) >= FULL_FIELD_MIN);
     }
 }
