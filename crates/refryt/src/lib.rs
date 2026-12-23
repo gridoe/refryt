@@ -26,6 +26,7 @@ pub mod cover_cache;
 pub mod crash;
 pub mod discord;
 pub mod downloads;
+pub mod editions;
 pub mod emoji;
 pub mod entity_stats;
 pub mod flatpak;
