@@ -2225,14 +2225,21 @@ impl Backend {
         });
     }
 
-    /// Rename a playlist and/or set its description. Optimistic: the app repaints first and a
-    /// failure puts the old text back.
-    pub fn update_playlist(&self, id: String, title: String, description: String) {
+    /// Rename a playlist, set its description, and/or change its visibility. Optimistic: the app
+    /// repaints first and a failure puts the old values back.
+    pub fn update_playlist(
+        &self,
+        id: String,
+        title: String,
+        description: String,
+        privacy: Option<crate::model::PlaylistPrivacy>,
+    ) {
         let (api, tx, ctx) = (Arc::clone(&self.api), self.tx.clone(), self.ctx.clone());
         self.rt.spawn(async move {
             let edit = crate::api::PlaylistEdit::SetMeta {
                 title: (!title.is_empty()).then(|| title.clone()),
                 description: Some(description),
+                privacy,
             };
             let event = match api.edit_playlist(&id, edit).await {
                 Ok(()) => Event::PlaylistEdited { id },

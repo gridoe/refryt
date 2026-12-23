@@ -542,8 +542,12 @@ pub(crate) struct PlaylistEditor {
     pub id: String,
     pub title: String,
     pub description: String,
-    /// The title before editing, so a refused save can be reverted.
+    /// Selected visibility, or `None` when the playlist's current value is unknown.
+    pub privacy: Option<crate::model::PlaylistPrivacy>,
+    /// The values before editing, so a refused save can be reverted and unchanged privacy is omitted.
     pub original_title: String,
+    pub original_privacy: Option<crate::model::PlaylistPrivacy>,
+    pub is_local: bool,
 }
 
 /// Where the app is looking right now. `Search` carries no payload: the editable query lives in
@@ -1050,6 +1054,7 @@ pub(crate) fn build_local_playlist(
         track_count: Some(format!("{} tracks", tracks.len())),
         thumbnail: None,
         editable: true,
+        privacy: None,
         in_library: false,
         library_add: None,
         library_remove: None,
@@ -1865,7 +1870,7 @@ pub struct App {
     /// A playlist whose editor should open as soon as its page loads (Edit from the rail).
     edit_on_load: Option<String>,
     /// The title a rename is reverting to if YouTube refuses it: (id, old title).
-    edit_revert: Option<(String, String)>,
+    edit_revert: Option<(String, String, Option<crate::model::PlaylistPrivacy>)>,
     /// Playlists fetched for the sidebar's context menu, so it can offer the page's track
     /// actions (shuffle, mix, queue, save) without opening the page. Bounded.
     pub(crate) rail_cache: std::collections::HashMap<String, crate::model::Playlist>,
@@ -6764,10 +6769,15 @@ impl App {
                 }
                 Event::PlaylistEditFailed { id, error } => {
                     tracing::warn!(%id, %error, "playlist update refused");
-                    if let Some((revert_id, old)) = self.edit_revert.take()
+                    if let Some((revert_id, old_title, old_privacy)) = self.edit_revert.take()
                         && revert_id == id
                     {
-                        self.set_playlist_title(&id, old);
+                        self.set_playlist_title(&id, old_title);
+                        if let Some(pl) = self.playlist.as_mut()
+                            && pl.id == id
+                        {
+                            pl.privacy = old_privacy;
+                        }
                     }
                     self.toast_error(&failure_text("Could not update the playlist", &error));
                 }
@@ -8352,7 +8362,10 @@ impl App {
             id: pl.id.clone(),
             title: pl.title.clone(),
             description: pl.description.clone().unwrap_or_default(),
+            privacy: pl.privacy,
             original_title: pl.title.clone(),
+            original_privacy: pl.privacy,
+            is_local: pl.source == crate::model::PlaylistSource::Local,
         });
     }
 
@@ -8378,11 +8391,18 @@ impl App {
             self.playlist_edit = Some(editor);
             return;
         }
+        let changed_privacy = editor
+            .privacy
+            .filter(|_| !editor.is_local)
+            .filter(|p| Some(*p) != editor.original_privacy);
         self.set_playlist_title(&editor.id, title.clone());
         if let Some(pl) = self.playlist.as_mut()
             && pl.id == editor.id
         {
             pl.description = Some(editor.description.clone());
+            if changed_privacy.is_some() {
+                pl.privacy = changed_privacy;
+            }
         }
         if self.is_local_playlist(&editor.id) {
             if let Some(lp) = self.local_playlists.iter_mut().find(|p| p.id == editor.id) {
@@ -8395,9 +8415,13 @@ impl App {
             self.toast("Playlist updated");
             return;
         }
-        self.edit_revert = Some((editor.id.clone(), editor.original_title));
+        self.edit_revert = Some((
+            editor.id.clone(),
+            editor.original_title,
+            editor.original_privacy,
+        ));
         self.backend
-            .update_playlist(editor.id, title, editor.description);
+            .update_playlist(editor.id, title, editor.description, changed_privacy);
     }
 
     /// Ask to delete a playlist: raises the confirm modal.
@@ -9919,6 +9943,7 @@ mod tests {
             track_count: Some("4 songs".to_owned()),
             thumbnail: None,
             editable: true,
+            privacy: None,
             in_library: false,
             library_add: None,
             library_remove: None,

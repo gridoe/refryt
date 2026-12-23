@@ -1010,6 +1010,7 @@ impl Api {
             duration_text: duration,
             thumbnail: p.thumbnail,
             editable: p.editable,
+            privacy: p.privacy,
             in_library: p.library.as_ref().is_some_and(|t| t.in_library),
             library_add: p.library.as_ref().and_then(|t| t.add.clone()),
             library_remove: p.library.as_ref().and_then(|t| t.remove.clone()),
@@ -1106,6 +1107,9 @@ impl Api {
             // from playlist" rather than risking a write to someone else's list. Same
             // conservatism for the header save control.
             editable: false,
+            privacy: d
+                .privacy
+                .and_then(|p| model::PlaylistPrivacy::parse(&p.to_string())),
             in_library: false,
             library_add: None,
             library_remove: None,
@@ -2170,10 +2174,11 @@ pub enum PlaylistEdit {
         set_video_id: String,
         before_set_video_id: String,
     },
-    /// Rename, and/or set the description. Either may be absent, but not both.
+    /// Rename, set the description, and/or change visibility. Any field may be absent.
     SetMeta {
         title: Option<String>,
         description: Option<String>,
+        privacy: Option<model::PlaylistPrivacy>,
     },
 }
 
@@ -2232,7 +2237,11 @@ impl ytmapi_rs::query::PostQuery for EditPlaylistQuery {
                 "setVideoId": set_video_id,
                 "movedSetVideoIdSuccessor": before_set_video_id,
             }),
-            PlaylistEdit::SetMeta { title, description } => {
+            PlaylistEdit::SetMeta {
+                title,
+                description,
+                privacy,
+            } => {
                 let mut actions = Vec::new();
                 if let Some(title) = title {
                     actions.push(serde_json::json!({
@@ -2244,6 +2253,12 @@ impl ytmapi_rs::query::PostQuery for EditPlaylistQuery {
                     actions.push(serde_json::json!({
                         "action": "ACTION_SET_PLAYLIST_DESCRIPTION",
                         "playlistDescription": description,
+                    }));
+                }
+                if let Some(privacy) = privacy {
+                    actions.push(serde_json::json!({
+                        "action": "ACTION_SET_PLAYLIST_PRIVACY",
+                        "playlistPrivacy": privacy.wire(),
                     }));
                 }
                 body.insert("actions".to_owned(), serde_json::json!(actions));
@@ -3374,5 +3389,51 @@ mod tests {
 
         let with = create_playlist_body("Mix", &["v1".into(), "v2".into()]);
         assert_eq!(with.get("videoIds"), Some(&serde_json::json!(["v1", "v2"])));
+    }
+
+    #[test]
+    fn edit_playlist_body_sends_privacy_action_once_when_changed() {
+        let q = EditPlaylistQuery {
+            playlist_id: "VLPLabc".into(),
+            edit: PlaylistEdit::SetMeta {
+                title: Some("New".into()),
+                description: Some("Desc".into()),
+                privacy: Some(model::PlaylistPrivacy::Unlisted),
+            },
+        };
+        let body = ytmapi_rs::query::PostQuery::header(&q);
+        assert_eq!(body.get("playlistId"), Some(&serde_json::json!("PLabc")));
+        let actions = body
+            .get("actions")
+            .and_then(|v| v.as_array())
+            .expect("actions array");
+        assert_eq!(actions.len(), 3);
+        assert_eq!(
+            actions[2],
+            serde_json::json!({
+                "action": "ACTION_SET_PLAYLIST_PRIVACY",
+                "playlistPrivacy": "UNLISTED",
+            })
+        );
+
+        let unchanged = EditPlaylistQuery {
+            playlist_id: "PLabc".into(),
+            edit: PlaylistEdit::SetMeta {
+                title: Some("New".into()),
+                description: Some("Desc".into()),
+                privacy: None,
+            },
+        };
+        let body = ytmapi_rs::query::PostQuery::header(&unchanged);
+        let actions = body
+            .get("actions")
+            .and_then(|v| v.as_array())
+            .expect("actions array");
+        assert_eq!(actions.len(), 2);
+        assert!(
+            actions
+                .iter()
+                .all(|a| a.get("action") != Some(&serde_json::json!("ACTION_SET_PLAYLIST_PRIVACY")))
+        );
     }
 }
