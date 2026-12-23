@@ -83,6 +83,10 @@ icons! {
     Volume2 => "volume-2",
     VolumeX => "volume-x",
     WifiOff => "wifi-off",
+    WindowClose => "window-close",
+    WindowMaximize => "window-maximize",
+    WindowMinimize => "window-minimize",
+    WindowRestore => "window-restore",
     X => "x",
 }
 

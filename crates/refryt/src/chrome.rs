@@ -139,30 +139,33 @@ fn window_button(ui: &mut Ui, palette: &Palette, icon: Icon, danger: bool) -> eg
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
 
     if ui.is_rect_visible(rect) {
-        let hovered = response.hovered();
-        if hovered {
+        let hover_t = crate::widgets::lit(ui, &response);
+        if hover_t > 0.001 {
             let bg = if danger {
                 palette.danger
             } else {
                 palette.glass(palette.surface_hover)
             };
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(theme::radii().small), bg);
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(theme::radii().small),
+                bg.gamma_multiply(hover_t),
+            );
         }
         // At rest they follow the window's focus, as a native title bar's do: full strength on
         // the window you're using, quieter on one in the background.
         let focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(true));
-        let fg = if hovered && danger {
-            Color32::WHITE
-        } else if hovered || focused {
+        let rest_fg = if focused {
             palette.text
         } else {
             // The faintest text tone, not the second: in several themes that one sits so close to
             // the text colour that a background window's buttons looked no different.
             palette.dim
         };
-        icon.image(fg, 14.0)
-            .paint_at(ui, Rect::from_center_size(rect.center(), vec2(14.0, 14.0)));
+        let hover_fg = if danger { Color32::WHITE } else { palette.text };
+        let fg = crate::widgets::mix(rest_fg, hover_fg, hover_t);
+        icon.image(fg, 16.0)
+            .paint_at(ui, Rect::from_center_size(rect.center(), vec2(16.0, 16.0)));
     }
     response
 }
@@ -309,11 +312,16 @@ fn native_drag_allowed(ctx: &egui::Context) -> bool {
 pub fn window_buttons(ui: &mut Ui, palette: &Palette) -> bool {
     let ctx = ui.ctx().clone();
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-    let close_clicked = window_button(ui, palette, Icon::X, true).clicked();
-    if window_button(ui, palette, Icon::Square, false).clicked() {
+    let max_glyph = if maximized {
+        Icon::WindowRestore
+    } else {
+        Icon::WindowMaximize
+    };
+    let close_clicked = window_button(ui, palette, Icon::WindowClose, true).clicked();
+    if window_button(ui, palette, max_glyph, false).clicked() {
         ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
     }
-    if window_button(ui, palette, Icon::Minus, false).clicked() {
+    if window_button(ui, palette, Icon::WindowMinimize, false).clicked() {
         minimize(&ctx);
     }
     close_clicked
