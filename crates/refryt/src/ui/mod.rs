@@ -430,6 +430,11 @@ pub(crate) enum RowAction {
     GoToArtist(String),
     /// Copy a song's link.
     CopyLink(String),
+    /// Copy plain text from a song menu, with the toast's noun (`"Title"`, `"Artist"`, …).
+    CopyText {
+        text: String,
+        what: &'static str,
+    },
     Rate {
         video_id: String,
         status: LikeStatus,

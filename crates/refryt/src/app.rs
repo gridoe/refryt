@@ -7626,6 +7626,10 @@ impl App {
                 self.backend.copy_text(crate::model::track_url(&id));
                 self.toast("Link copied");
             }
+            RowAction::CopyText { text, what } => {
+                self.backend.copy_text(text);
+                self.toast(&format!("{what} copied"));
+            }
             RowAction::Rate { video_id, status } => {
                 if !self.signed_in() {
                     // No optimistic update and no request: without a session the write is
