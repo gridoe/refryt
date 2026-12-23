@@ -2426,7 +2426,7 @@ pub(crate) fn page_header(
         ui.painter().text(
             egui::pos2(tx, dy),
             egui::Align2::LEFT_CENTER,
-            widgets::truncate_to(ui, description, theme::regular(13.0), text_w),
+            widgets::truncate_to(ui, &one_line(description), theme::regular(13.0), text_w),
             theme::regular(13.0),
             palette.secondary,
         );
@@ -3120,6 +3120,11 @@ pub(crate) fn credits_popup(app: &mut crate::app::App, ui: &mut egui::Ui) {
     if dismissed || close || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
         app.credits_popup = None;
     }
+}
+
+/// `text` on one line: a line break in a description would start a second one over the credits.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Every playable entry in `items`, in order — mirrors [`crate::model::SearchResults::playable`]
