@@ -5316,7 +5316,10 @@ fn menu_row(
 /// points thick.
 const SEEK_HIT_HEIGHT: f32 = 24.0;
 
-/// A seek bar. Returns the position to seek to, in seconds, when the user scrubs.
+/// A seek bar. Returns the position to seek to, in seconds, when the user lets go of it.
+///
+/// While it is held, the bar and its elapsed time follow the pointer and the song plays on where
+/// it was: seeking on every frame of a drag had mpv ask the stream for each point passed over.
 ///
 /// Drawn rather than composed from egui widgets so the hit area can be taller than the visible
 /// 4px line — a hairline you have to hit exactly is miserable to use. `labels` hangs the elapsed
@@ -5334,7 +5337,33 @@ pub fn seek_bar(
     // At least `SEEK_HIT_HEIGHT` tall, centred on the line, whatever the line's own thickness.
     let hit = bar.expand2(vec2(0.0, ((SEEK_HIT_HEIGHT - bar.height()) / 2.0).max(0.0)));
     let response = ui.interact(hit, egui::Id::new("ytm-seek"), Sense::click_and_drag());
-    let active = response.hovered() || response.dragged();
+    let held = response.is_pointer_button_down_on();
+    let active = response.hovered() || held;
+
+    // Where the pointer holds the bar, and the length it was taken from: a song that ends under
+    // a held bar must not have its place carried into the next one.
+    let hold = response.id.with("hold");
+    if held
+        && duration > 0.0
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let at = ((pos.x - bar.min.x) / bar.width()).clamp(0.0, 1.0);
+        ui.data_mut(|d| {
+            let taken: (f32, f64) = d.get_temp(hold).unwrap_or((at, duration));
+            d.insert_temp(hold, (at, taken.1));
+        });
+    }
+    let scrub = ui
+        .data(|d| d.get_temp::<(f32, f64)>(hold))
+        .filter(|(_, of)| (of - duration).abs() < 1.0)
+        .map(|(at, _)| at);
+    if !held {
+        ui.data_mut(|d| d.remove_temp::<(f32, f64)>(hold));
+    }
+    let (fraction, position) = match scrub {
+        Some(at) => (at, f64::from(at) * duration),
+        None => (fraction, position),
+    };
 
     let radius = CornerRadius::same(2);
     ui.painter()
@@ -5377,15 +5406,10 @@ pub fn seek_bar(
         }
     }
 
-    if duration <= 0.0 {
-        return None;
-    }
-    if response.clicked() || response.dragged() {
-        let pos = response.interact_pointer_pos()?;
-        let t = ((pos.x - bar.min.x) / bar.width()).clamp(0.0, 1.0) as f64;
-        return Some(t * duration);
-    }
-    None
+    (response.clicked() || response.drag_stopped())
+        .then_some(scrub)
+        .flatten()
+        .map(|at| f64::from(at) * duration)
 }
 
 /// One scroll notch, in the same units as `smooth_scroll_delta`. Kept equal to the
@@ -6090,6 +6114,56 @@ mod tests {
         let card = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(200.0, 300.0));
         let rows = notch_rows(card, 20.0, 8.0);
         assert_eq!(rows[0].last().unwrap().0, corner_clearance(20.0, 8.0));
+    }
+
+    /// A held seek bar shows where it would go and asks for one seek, when it is let go.
+    #[test]
+    fn a_seek_bar_seeks_once_when_it_is_let_go() {
+        use egui::{Event, PointerButton, Pos2};
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let palette = crate::theme::Palette::dark();
+        let bar = Rect::from_min_size(Pos2::new(100.0, 100.0), vec2(200.0, 4.0));
+        let mut t = 0.0;
+        let mut pass = |events: Vec<Event>, duration: f64| {
+            t += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let mut seek = None;
+            ctx.run_ui(input, |ui| {
+                seek = seek_bar(ui, &palette, bar, 0.0, duration, 0.0, true);
+            })
+            .drop_without_applying_deltas();
+            seek
+        };
+        let at = |x: f32| Pos2::new(x, 102.0);
+        let button = |x: f32, pressed: bool| Event::PointerButton {
+            pos: at(x),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        pass(vec![Event::PointerMoved(at(120.0))], 100.0);
+        assert_eq!(pass(vec![button(120.0, true)], 100.0), None);
+        for x in [140.0, 180.0, 200.0] {
+            assert_eq!(pass(vec![Event::PointerMoved(at(x))], 100.0), None);
+        }
+        assert_eq!(pass(vec![button(200.0, false)], 100.0), Some(50.0));
+        assert_eq!(pass(vec![], 100.0), None);
+
+        // A plain click, without a drag.
+        assert_eq!(pass(vec![button(150.0, true)], 100.0), None);
+        assert_eq!(pass(vec![button(150.0, false)], 100.0), Some(25.0));
+
+        // The song changed while the bar was held: its place means nothing in the next one.
+        pass(vec![button(150.0, true)], 100.0);
+        pass(vec![Event::PointerMoved(at(250.0))], 100.0);
+        pass(vec![Event::PointerMoved(at(251.0))], 240.0);
+        assert_eq!(pass(vec![button(251.0, false)], 240.0), None);
     }
 
     /// A switch flips on click and only on click: hovering and pressing without releasing
