@@ -1040,8 +1040,7 @@ impl Backend {
 
         Ok(Self {
             rt,
-            http: reqwest::Client::builder()
-                .use_rustls_tls()
+            http: crate::http::client()
                 .build()
                 .map_err(|e| anyhow::anyhow!("could not build the image client: {e}"))?,
             api,
