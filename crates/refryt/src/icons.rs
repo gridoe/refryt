@@ -25,6 +25,7 @@ icons! {
     ChevronLeft => "chevron-left",
     ChevronRight => "chevron-right",
     Check => "check",
+    Clock => "clock",
     Copy => "copy",
     Credits => "credits",
     Compass => "compass",

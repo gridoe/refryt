@@ -27,6 +27,7 @@ pub mod scrollbar;
 pub mod search;
 pub mod settings;
 pub mod sidebar;
+pub(crate) mod song_table;
 pub mod splash;
 pub mod topbar;
 pub mod update;
@@ -312,6 +313,8 @@ pub(crate) struct RowSpec<'a> {
     pub like: LikeStatus,
     /// See `widgets::TrackRow::add_to` — the Suggestions under your own playlist.
     pub add_to: Option<&'a str>,
+    /// See `widgets::TrackRow::cells` — a playlist's grid.
+    pub cells: Option<song_table::Cells<'a>>,
 }
 
 /// A row's rating: its own when the source carried one, else the liked index's. Search results,
@@ -579,7 +582,8 @@ pub(crate) fn spec_rows<'d>(
         let like = row_like(&s, liked);
         // Only an editable playlist's own track list ever sets this — see `RowMenu::playlist_id`
         // and `ListOutcome::reorder`'s own doc comments.
-        let draggable = s.menu.as_ref().and_then(|m| m.playlist_id).is_some();
+        let draggable = s.menu.as_ref().and_then(|m| m.playlist_id).is_some()
+            && s.cells.is_none_or(|c| c.movable);
         // A video still is 16:9; fetch its wide crop so the row draws it at its own aspect
         // instead of squeezing it into the square cover slot. A hidden slot fetches nothing.
         let art = if s.hide_art {
@@ -622,6 +626,7 @@ pub(crate) fn spec_rows<'d>(
                 show_rating: s.show_rating,
                 quiet_like: s.quiet_like,
                 add_to: s.add_to,
+                cells: s.cells,
             },
         );
         // A link wins over the row: clicking the artist name must not also start the track.
@@ -730,6 +735,7 @@ fn paint_grid_cell<'d>(
             show_rating: s.show_rating,
             quiet_like: s.quiet_like,
             add_to: s.add_to,
+            cells: s.cells,
         },
     );
     // A link wins over the row: clicking the artist name must not also start the track.
@@ -967,40 +973,66 @@ pub(crate) fn track_rows_quiet(
         liked,
         tracks.len(),
         |i| {
-            let t = &tracks[i];
-            RowSpec {
-                number: numbered.then_some(i + 1),
-                rank: t.rank.as_deref(),
-                trend: t.trend,
-                title: &t.title,
-                album_id: t.album_id.as_deref(),
-                subtitle: track_subtitle_inner(t, hide_album),
-                duration: t.duration,
-                plays: t.plays.as_deref(),
-                explicit: t.explicit,
-                active: is_active(now, &t.video_id),
-                playing: is_active(now, &t.video_id) && !now.paused,
-                badge: None,
-                // Square, always: `t.wide` marks a music video for playback, but the art in a
-                // track list is the album/playlist cover and a 16:9 slot only crops it.
-                shape: widgets::ArtShape::Square,
+            track_spec(
+                &tracks[i],
+                numbered.then_some(i + 1),
+                now,
+                playlist_id,
+                playlists,
+                signed_in,
+                hide_album,
                 hide_art,
-                tight: false,
-                thumbnail: t.thumbnail.as_ref(),
-                menu: Some(widgets::RowMenu {
-                    track: t,
-                    playlist_id,
-                    playlists,
-                    signed_in,
-                    queue_index: None,
-                }),
-                like: t.like,
-                show_rating: true,
                 quiet_like,
-                add_to: None,
-            }
+            )
         },
     )
+}
+
+/// One track's row, as every plain list of tracks sets it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn track_spec<'a>(
+    t: &'a crate::model::Track,
+    number: Option<usize>,
+    now: &crate::player::NowPlaying,
+    playlist_id: Option<&'a str>,
+    playlists: &'a [PlaylistRef],
+    signed_in: bool,
+    hide_album: bool,
+    hide_art: bool,
+    quiet_like: bool,
+) -> RowSpec<'a> {
+    RowSpec {
+        number,
+        rank: t.rank.as_deref(),
+        trend: t.trend,
+        title: &t.title,
+        album_id: t.album_id.as_deref(),
+        subtitle: track_subtitle_inner(t, hide_album),
+        duration: t.duration,
+        plays: t.plays.as_deref(),
+        explicit: t.explicit,
+        active: is_active(now, &t.video_id),
+        playing: is_active(now, &t.video_id) && !now.paused,
+        badge: None,
+        // Square, always: `t.wide` marks a music video for playback, but the art in a
+        // track list is the album/playlist cover and a 16:9 slot only crops it.
+        shape: widgets::ArtShape::Square,
+        hide_art,
+        tight: false,
+        thumbnail: t.thumbnail.as_ref(),
+        menu: Some(widgets::RowMenu {
+            track: t,
+            playlist_id,
+            playlists,
+            signed_in,
+            queue_index: None,
+        }),
+        like: t.like,
+        show_rating: true,
+        quiet_like,
+        add_to: None,
+        cells: None,
+    }
 }
 
 /// How many columns an artist's Top songs take at `width`: one per 400 pt, up to three.
@@ -1106,6 +1138,7 @@ pub(crate) fn shelf_track_spec<'a>(
         show_rating: true,
         quiet_like: false,
         add_to: None,
+        cells: None,
     }
 }
 
@@ -3207,6 +3240,7 @@ pub(crate) fn entry_row_spec<'a>(
         show_rating: true,
         quiet_like: false,
         add_to: None,
+        cells: None,
     }
 }
 

@@ -316,6 +316,7 @@ fn rows(app: &mut App, ui: &mut egui::Ui, list: &[usize]) -> crate::ui::ListOutc
                 show_rating: false,
                 quiet_like: false,
                 add_to: None,
+                cells: None,
             }
         },
     )
@@ -389,6 +390,7 @@ fn now_playing(app: &mut App, ui: &mut egui::Ui) {
                 show_rating: false,
                 quiet_like: false,
                 add_to: None,
+                cells: None,
             })
         })
         .inner;
