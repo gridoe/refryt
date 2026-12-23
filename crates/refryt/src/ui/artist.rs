@@ -1004,16 +1004,11 @@ fn shelves(app: &mut App, ui: &mut egui::Ui) {
     // One snapshot for the frame — a refcount bump, not a copy — the same pattern every sibling
     // feed (home/explore/releases/moods/history) already uses, so `artist_shelf` below can take
     // `&mut App` for navigation and the texture cache without holding a borrow on `app.artist`.
-    let Some((shelves, name)) = app
-        .artist
-        .as_ref()
-        .map(|a| (Arc::clone(&a.shelves), a.name.clone()))
-    else {
+    let Some(shelves) = app.artist.as_ref().map(|a| Arc::clone(&a.shelves)) else {
         return;
     };
-    let versions = crate::ui::versions::artist_shelves(ui.ctx(), &shelves, &name);
-    for (s, grouped) in shelves.iter().zip(&versions.grouped) {
-        crate::ui::artist_shelf(app, ui, s, grouped.as_ref());
+    for s in shelves.iter() {
+        crate::ui::artist_shelf(app, ui, s);
     }
 }
 

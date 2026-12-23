@@ -34,7 +34,6 @@ pub mod splash;
 pub mod topbar;
 pub mod update;
 pub mod upnext;
-pub mod versions;
 pub mod video;
 pub mod whats_new;
 
@@ -1165,22 +1164,6 @@ pub(crate) fn entry_grid(
     items: &[Entry],
     ctx: &ReleaseCtx<'_>,
 ) -> GridOutcome {
-    versioned_grid(ui, palette, images, backend, now, items, &[], ctx)
-}
-
-/// [`entry_grid`] for a shelf with versions gathered: a card with more than one is marked, and
-/// lists them. `editions` runs alongside `items`.
-#[allow(clippy::too_many_arguments)]
-fn versioned_grid(
-    ui: &mut egui::Ui,
-    palette: &theme::Palette,
-    images: &mut Images,
-    backend: &Backend,
-    now: &crate::player::NowPlaying,
-    items: &[Entry],
-    editions: &[Vec<crate::editions::Edition>],
-    ctx: &ReleaseCtx<'_>,
-) -> GridOutcome {
     let mut clicked = None;
     let mut played = None;
     let mut link = None;
@@ -1194,15 +1177,6 @@ fn versioned_grid(
             }
             if link.is_none() {
                 link = card.link;
-            }
-            // Drawn after the card, so a click on it is not one on the card.
-            if let Some(versions) = editions.get(i).filter(|v| !v.is_empty())
-                && ui.is_rect_visible(card.rect)
-            {
-                let art = widgets::card_art(card.rect, card_w, widgets::ArtShape::Square);
-                if let Some(id) = versions::badge(ui, palette, art, versions) {
-                    link = Some(Route::Album(id));
-                }
             }
             if card.play {
                 played = Some(i);
@@ -1420,7 +1394,6 @@ fn grid_card(
         }
     }
     CardOutcome {
-        rect: hit.response.rect,
         clicked,
         play: hit.play,
         link,
@@ -1430,7 +1403,6 @@ fn grid_card(
 
 /// What one card reports.
 struct CardOutcome {
-    rect: egui::Rect,
     clicked: bool,
     /// See `widgets::CardClick::play` — wins over `clicked`.
     play: bool,
@@ -1827,12 +1799,7 @@ pub(crate) fn shelf_carousel(
 /// no renamed heading, no colour change, no box, so the row that was already on screen doesn't
 /// move: both states build the heading the same way, and the title's own height is what sets
 /// the row's height either way.
-pub(crate) fn artist_shelf(
-    app: &mut crate::app::App,
-    ui: &mut egui::Ui,
-    shelf: &Shelf,
-    grouped: Option<&crate::editions::Grouped>,
-) {
+pub(crate) fn artist_shelf(app: &mut crate::app::App, ui: &mut egui::Ui, shelf: &Shelf) {
     if shelf.items.is_empty() {
         return;
     }
@@ -1855,7 +1822,7 @@ pub(crate) fn artist_shelf(
         }
     });
     ui.add_space(4.0);
-    draw_shelf_grid(app, ui, shelf, grouped);
+    draw_shelf_grid(app, ui, shelf);
     if show_all {
         app.expand_artist_shelf(&shelf.title);
     }
@@ -1915,17 +1882,7 @@ pub(crate) fn shelf_show_all(ui: &mut egui::Ui, palette: &theme::Palette) -> egu
     response
 }
 
-fn draw_shelf_grid(
-    app: &mut crate::app::App,
-    ui: &mut egui::Ui,
-    shelf: &Shelf,
-    grouped: Option<&crate::editions::Grouped>,
-) {
-    // A click indexes into what is on screen, so the grouped shelf stands in for all of it.
-    let (shelf, editions) = match grouped {
-        Some(g) => (&g.shelf, g.editions.as_slice()),
-        None => (shelf, [].as_slice()),
-    };
+fn draw_shelf_grid(app: &mut crate::app::App, ui: &mut egui::Ui, shelf: &Shelf) {
     let signed_in = app.signed_in();
     let grid = {
         let crate::app::App {
@@ -1944,16 +1901,7 @@ fn draw_shelf_grid(
             rail: rail_cache,
             albums: album_cache,
         };
-        versioned_grid(
-            ui,
-            palette,
-            images,
-            backend,
-            now,
-            &shelf.items,
-            editions,
-            &ctx,
-        )
+        entry_grid(ui, palette, images, backend, now, &shelf.items, &ctx)
     };
     finish_grid(app, shelf, grid);
 }

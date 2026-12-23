@@ -3942,7 +3942,7 @@ pub fn card_size(width: f32, shape: ArtShape) -> egui::Vec2 {
 }
 
 /// A card's cover: inset 8pt from the card's top and sides.
-pub(crate) fn card_art(card: Rect, width: f32, shape: ArtShape) -> Rect {
+fn card_art(card: Rect, width: f32, shape: ArtShape) -> Rect {
     Rect::from_min_size(
         card.min + vec2(8.0, 8.0),
         vec2(width - 16.0, card_art_height(width, shape)),
