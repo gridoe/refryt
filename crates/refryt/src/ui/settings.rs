@@ -1458,6 +1458,8 @@ pub(crate) fn import_controls(
             chosen = Some(only.arg.clone());
         }
     } else {
+        let labels: Vec<&str> = browsers.iter().map(|b| b.label).collect();
+        let width = widgets::compact_dropdown_width(ui, &labels, false);
         egui::Popup::new(
             ui.id().with("import-choose-browser"),
             ui.ctx().clone(),
@@ -1467,13 +1469,13 @@ pub(crate) fn import_controls(
         .kind(egui::PopupKind::Menu)
         .frame(widgets::menu_frame(ui, &p))
         .layout(egui::Layout::top_down_justified(egui::Align::Min))
-        .width(widgets::MENU_WIDTH)
+        .width(width)
         .gap(4.0)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .open_memory(button.clicked().then_some(egui::SetOpenCommand::Toggle))
         .show(|mui| {
             for b in browsers {
-                if widgets::menu_item_plain(mui, &p, b.label, None).clicked() {
+                if widgets::compact_menu_item(mui, &p, b.label, false).clicked() {
                     chosen = Some(b.arg.clone());
                     mui.close();
                 }
