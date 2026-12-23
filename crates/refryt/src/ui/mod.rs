@@ -2917,15 +2917,16 @@ pub(crate) fn credits_popup(app: &mut crate::app::App, ui: &mut egui::Ui) {
     };
     let palette = app.palette;
     let width = 420.0_f32.min(screen.width() - 40.0);
-    let est_rows = match &state {
-        CreditsState::Loading | CreditsState::Failed(_) => 2.0,
-        CreditsState::Loaded(sections) if sections.is_empty() => 2.0,
-        CreditsState::Loaded(sections) => sections
-            .iter()
-            .map(|s| 1.4 + s.lines.len() as f32)
-            .sum::<f32>(),
+    let est_h = match &state {
+        CreditsState::Loading | CreditsState::Failed(_) => 28.0,
+        CreditsState::Loaded(sections) if sections.is_empty() => 28.0,
+        CreditsState::Loaded(sections) => {
+            let gaps = sections.len().saturating_sub(1) as f32 * 10.0;
+            let lines: f32 = sections.iter().map(|s| 1.0 + s.lines.len() as f32).sum();
+            gaps + lines * 22.0
+        }
     };
-    let height = (130.0 + est_rows * 20.0).clamp(170.0, (screen.height() - 80.0).min(520.0));
+    let height = (138.0 + est_h).clamp(170.0, (screen.height() - 80.0).min(540.0));
 
     let mut dismissed = false;
     let mut close = false;
@@ -2979,7 +2980,7 @@ pub(crate) fn credits_popup(app: &mut crate::app::App, ui: &mut egui::Ui) {
                     .color(palette.secondary),
             );
             body.add_space(10.0);
-            let scroll_h = (card.height() - 108.0).max(52.0);
+            let scroll_h = (card.height() - 122.0).max(52.0);
             egui::ScrollArea::vertical()
                 .id_salt("ytm-credits-scroll")
                 .max_height(scroll_h)
