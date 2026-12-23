@@ -1,15 +1,12 @@
-//! Windows: Previous, Play/Pause and Next under the taskbar thumbnail, and the song's progress on
-//! the taskbar button, both through `ITaskbarList3`.
+//! Windows: Previous, Play/Pause and Next under the taskbar thumbnail, through `ITaskbarList3`.
 //!
 //! Windows makes the taskbar button when the window is first shown, and again after Explorer
 //! restarts or the window comes back from the tray. Each time it says so with the
-//! `TaskbarButtonCreated` message, which a window subclass catches to add the buttons and put the
-//! progress back. A click arrives there too, as `WM_COMMAND`, and goes to the app through the
-//! tray's queue, so it works while the window is minimised.
+//! `TaskbarButtonCreated` message, which a window subclass catches to add the buttons. A click
+//! arrives there too, as `WM_COMMAND`, and goes to the app through the tray's queue, so it works
+//! while the window is minimised.
 //!
-//! What to show and when is decided outside the Windows code, where any platform can test it.
-
-use std::time::{Duration, Instant};
+//! What to show is decided outside the Windows code, where any platform can test it.
 
 /// A button under the thumbnail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,13 +32,6 @@ impl Button {
     }
 }
 
-/// The progress bar is in thousandths: finer than a taskbar button is wide.
-pub const PROGRESS_SCALE: u64 = 1000;
-
-/// The least time between two moves of the progress bar. A little under a second, so the app's
-/// once-a-second frames are not each put off by a few milliseconds.
-const PROGRESS_EVERY: Duration = Duration::from_millis(900);
-
 /// What the taskbar shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Status {
@@ -49,68 +39,16 @@ pub struct Status {
     pub has_track: bool,
     /// The middle button reads Pause.
     pub playing: bool,
-    /// Progress in thousandths, or `None` for no bar.
-    pub progress: Option<u64>,
 }
 
 impl Status {
     /// `started` is whether anything has been played: a queue restored from the last run is not
-    /// playing, so it gets working buttons and no bar.
-    pub fn new(has_track: bool, started: bool, paused: bool, position: f64, duration: f64) -> Self {
-        let progress = (has_track && started && duration > 0.0).then(|| {
-            ((position / duration).clamp(0.0, 1.0) * PROGRESS_SCALE as f64).round() as u64
-        });
+    /// playing, so its middle button reads Play.
+    pub fn new(has_track: bool, started: bool, paused: bool) -> Self {
         Self {
             has_track,
             playing: has_track && started && !paused,
-            progress,
         }
-    }
-
-    /// Whether going from `self` to `next` only moves the bar along.
-    fn only_moves(self, next: Status) -> bool {
-        self.has_track == next.has_track
-            && self.playing == next.playing
-            && self.progress.is_some() == next.progress.is_some()
-    }
-}
-
-/// What to do about the latest [`Status`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Step {
-    /// Hand it to Windows.
-    Send,
-    /// Too soon after the last move: look again after this long.
-    Wait(Duration),
-    /// Windows already shows it.
-    Nothing,
-}
-
-/// Holds the progress bar to about one move a second. Anything else (play, pause, a new or
-/// vanished song) goes out at once.
-#[derive(Default)]
-pub struct Throttle {
-    sent: Option<(Status, Instant)>,
-}
-
-impl Throttle {
-    pub fn step(&mut self, next: Status, now: Instant) -> Step {
-        if let Some((last, at)) = self.sent {
-            if last == next {
-                return Step::Nothing;
-            }
-            let since = now.saturating_duration_since(at);
-            if last.only_moves(next) && since < PROGRESS_EVERY {
-                return Step::Wait(PROGRESS_EVERY - since);
-            }
-        }
-        self.sent = Some((next, now));
-        Step::Send
-    }
-
-    /// What Windows was last told, to tell it again when the taskbar button is remade.
-    pub fn sent(&self) -> Status {
-        self.sent.map(|(s, _)| s).unwrap_or_default()
     }
 }
 
@@ -180,7 +118,6 @@ pub use win::{install, publish};
 #[cfg(target_os = "windows")]
 mod win {
     use std::cell::RefCell;
-    use std::time::Instant;
 
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::HWND as ComHwnd;
@@ -188,8 +125,8 @@ mod win {
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     };
     use windows::Win32::UI::Shell::{
-        ITaskbarList3, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, THB_FLAGS, THB_ICON, THB_TOOLTIP,
-        THBF_DISABLED, THBF_ENABLED, THUMBBUTTON, TaskbarList,
+        ITaskbarList3, THB_FLAGS, THB_ICON, THB_TOOLTIP, THBF_DISABLED, THBF_ENABLED, THUMBBUTTON,
+        TaskbarList,
     };
     use windows::Win32::UI::WindowsAndMessaging::HICON as ComIcon;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -204,7 +141,7 @@ mod win {
         MSGFLT_ALLOW, RegisterWindowMessageW, WM_COMMAND, WM_NCDESTROY, WM_SETTINGCHANGE,
     };
 
-    use super::{Button, Glyph, ICON_PX, PROGRESS_SCALE, Status, Step, Throttle};
+    use super::{Button, Glyph, ICON_PX, Status};
     use crate::tray::TrayAction;
 
     /// Tells this subclass apart from the others on the window.
@@ -221,7 +158,8 @@ mod win {
         created: u32,
         /// Whether the current taskbar button has the three buttons.
         added: bool,
-        throttle: Throttle,
+        /// What the buttons were last told.
+        status: Status,
     }
 
     thread_local! {
@@ -235,7 +173,7 @@ mod win {
     }
 
     /// Watch the app's window. Call once, on the UI thread, before the window is first shown.
-    /// Failing only costs the buttons and the bar.
+    /// Failing only costs the buttons.
     pub fn install(handles: &impl HasWindowHandle, ctx: &egui::Context) {
         let Some(RawWindowHandle::Win32(handle)) = handles.window_handle().ok().map(|h| h.as_raw())
         else {
@@ -271,7 +209,7 @@ mod win {
             icons,
             created,
             added: false,
-            throttle: Throttle::default(),
+            status: Status::default(),
         }));
         unsafe {
             // Explorer's message has to get through even if the app runs as administrator.
@@ -283,28 +221,10 @@ mod win {
         }
     }
 
-    /// Show `status`. Cheap to call every frame: Windows is only told about changes, and the bar
-    /// only about once a second.
+    /// Show `status`. Cheap to call every frame: Windows is only told about changes.
     pub fn publish(status: Status) {
-        let Some((step, ctx)) = with(|t| {
-            let before = t.throttle.sent();
-            let step = t.throttle.step(status, Instant::now());
-            let buttons = (before.has_track, before.playing) != (status.has_track, status.playing);
-            ((step, buttons), t.ctx.clone())
-        }) else {
-            return;
-        };
-        match step {
-            (Step::Send, buttons) => {
-                if buttons {
-                    show_buttons();
-                }
-                show_progress();
-            }
-            // A pause or a seek may be the last thing to happen for a while, so ask for the frame
-            // that sends it.
-            (Step::Wait(after), _) => ctx.request_repaint_after(after),
-            (Step::Nothing, _) => {}
+        if with(|t| std::mem::replace(&mut t.status, status) != status) == Some(true) {
+            show_buttons();
         }
     }
 
@@ -338,35 +258,9 @@ mod win {
         }
     }
 
-    fn show_progress() {
-        let Some((list, hwnd, status)) =
-            with(|t| (t.list.clone(), ComHwnd(t.hwnd as _), t.throttle.sent()))
-        else {
-            return;
-        };
-        // SAFETY: a live window on its own thread. Both fail while it is hidden in the tray and
-        // has no taskbar button, which is fine: it is told again when the button is remade.
-        unsafe {
-            match status.progress {
-                Some(done) => {
-                    let _ = list.SetProgressValue(hwnd, done, PROGRESS_SCALE);
-                    let state = if status.playing {
-                        TBPF_NORMAL
-                    } else {
-                        TBPF_PAUSED
-                    };
-                    let _ = list.SetProgressState(hwnd, state);
-                }
-                None => {
-                    let _ = list.SetProgressState(hwnd, TBPF_NOPROGRESS);
-                }
-            }
-        }
-    }
-
     impl Taskbar {
         fn buttons(&self) -> [THUMBBUTTON; 3] {
-            let status = self.throttle.sent();
+            let status = self.status;
             Button::ALL.map(|button| {
                 let (icon, tip) = match button {
                     Button::Previous => (self.icons.previous, "Previous"),
@@ -423,7 +317,6 @@ mod win {
         } else if with(|t| msg == t.created && msg != 0) == Some(true) {
             with(|t| t.added = false);
             add_buttons();
-            show_progress();
         }
         // SAFETY: the arguments as they came in.
         unsafe { DefSubclassProc(h, msg, wparam, lparam) }
@@ -558,41 +451,12 @@ mod tests {
     }
 
     #[test]
-    fn the_bar_shows_only_for_a_song_that_has_started() {
-        let restored = Status::new(true, false, false, 30.0, 180.0);
+    fn a_restored_song_has_buttons_and_is_not_playing() {
+        let restored = Status::new(true, false, false);
         assert!(restored.has_track && !restored.playing);
-        assert_eq!(restored.progress, None);
-        assert_eq!(Status::new(false, true, false, 0.0, 0.0), Status::default());
-        let paused = Status::new(true, true, true, 45.0, 180.0);
-        assert!(!paused.playing);
-        assert_eq!(paused.progress, Some(250));
-        assert_eq!(
-            Status::new(true, true, false, 200.0, 180.0).progress,
-            Some(PROGRESS_SCALE)
-        );
-        assert_eq!(Status::new(true, true, false, 1.0, 0.0).progress, None);
-    }
-
-    #[test]
-    fn the_bar_moves_once_a_second_and_the_rest_goes_at_once() {
-        let mut throttle = Throttle::default();
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        let playing = |position| Status::new(true, true, false, position, 100.0);
-
-        assert_eq!(throttle.step(playing(1.0), at(0)), Step::Send);
-        assert_eq!(throttle.step(playing(1.0), at(5000)), Step::Nothing);
-        assert_eq!(throttle.step(playing(2.0), at(5000)), Step::Send);
-        assert_eq!(
-            throttle.step(playing(50.0), at(5400)),
-            Step::Wait(Duration::from_millis(500))
-        );
-        // Held back, not forgotten.
-        assert_eq!(throttle.sent(), playing(2.0));
-        assert_eq!(throttle.step(playing(50.0), at(5900)), Step::Send);
-        let paused = Status::new(true, true, true, 50.0, 100.0);
-        assert_eq!(throttle.step(paused, at(5901)), Step::Send);
-        assert_eq!(throttle.step(Status::default(), at(5902)), Step::Send);
+        assert!(Status::new(true, true, false).playing);
+        assert!(!Status::new(true, true, true).playing);
+        assert_eq!(Status::new(false, true, false), Status::default());
     }
 
     #[test]
