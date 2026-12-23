@@ -4712,6 +4712,9 @@ fn choice_icon(label: &str) -> Option<Icon> {
         "List" => Some(Icon::List),
         "Compact" => Some(Icon::AlignJustify),
         "Account" => Some(Icon::CircleUser),
+        "Public" => Some(Icon::Globe),
+        "Unlisted" => Some(Icon::Link),
+        "Private" => Some(Icon::Lock),
         "On this computer" => Some(Icon::Laptop),
         _ => None,
     }
@@ -4945,6 +4948,84 @@ pub fn view_dropdown(
             }
         });
     (choice, picked)
+}
+
+/// A dropdown in an outlined pill, for a dialog's foot: the current choice with its icon, and a
+/// chevron. `placeholder` stands in while the current choice is not known. Returns the index of
+/// the option clicked this frame, same contract as [`dropdown`].
+pub fn outline_dropdown(
+    ui: &mut Ui,
+    palette: &Palette,
+    id: egui::Id,
+    current: Option<&str>,
+    placeholder: &str,
+    options: &[&str],
+) -> Option<usize> {
+    const HEIGHT: f32 = 36.0;
+    const INSET: f32 = 16.0;
+    const ICON: f32 = 16.0;
+    const GAP: f32 = 8.0;
+    const CHEVRON: f32 = 8.0;
+    let font = theme::semibold(13.0);
+    let icon = current.and_then(choice_icon);
+    // The pill keeps its width whatever is chosen, so picking another does not move the chevron
+    // out from under the pointer.
+    let label_w = options
+        .iter()
+        .copied()
+        .chain([placeholder])
+        .map(|label| text_width(ui, label, &font))
+        .fold(0.0_f32, f32::max)
+        .ceil();
+    let size = vec2(INSET + ICON + GAP + label_w + GAP + CHEVRON + INSET, HEIGHT);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let t = lit(ui, &response);
+        let nudge = press_offset(&response);
+        ui.painter().rect(
+            rect,
+            theme::pill(rect),
+            palette.surface_hover.gamma_multiply(t),
+            egui::Stroke::new(1.0, mix(palette.outline, palette.text, 0.5 * t)),
+            egui::StrokeKind::Inside,
+        );
+        let mut x = rect.left() + INSET;
+        if let Some(icon) = icon {
+            let centre = egui::pos2(x + ICON / 2.0, rect.center().y) + nudge;
+            icon.image(palette.text, ICON)
+                .paint_at(ui, Rect::from_center_size(centre, vec2(ICON, ICON)));
+            x += ICON + GAP;
+        }
+        ui.painter().text(
+            egui::pos2(x, rect.center().y) + nudge,
+            egui::Align2::LEFT_CENTER,
+            current.unwrap_or(placeholder),
+            font,
+            palette.text,
+        );
+        // Drawn, as [`text_dropdown`]'s is.
+        let c = egui::pos2(rect.right() - INSET - CHEVRON / 2.0, rect.center().y) + nudge;
+        ui.painter().add(egui::Shape::line(
+            vec![
+                c + vec2(-3.5, -1.75),
+                c + vec2(0.0, 1.75),
+                c + vec2(3.5, -1.75),
+            ],
+            egui::Stroke::new(COMPACT_STROKE, mix(palette.secondary, palette.text, t)),
+        ));
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+    }
+    text_options(
+        ui,
+        palette,
+        id,
+        &response,
+        current.unwrap_or_default(),
+        options,
+        true,
+    )
 }
 
 /// A dropdown triggered by its own current choice in quiet text with a chevron, for a line that

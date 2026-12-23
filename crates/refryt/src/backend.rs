@@ -310,7 +310,7 @@ pub enum Event {
         video_count: usize,
     },
     PlaylistCreateFailed {
-        title: String,
+        new: crate::model::NewPlaylist,
         video_ids: Vec<String>,
         error: String,
     },
@@ -2018,14 +2018,17 @@ impl Backend {
     }
 
     /// Create a playlist on the account, optionally seeded with songs, then reload the rail.
-    pub fn create_playlist(&self, title: String, video_ids: Vec<String>) {
+    pub fn create_playlist(&self, new: crate::model::NewPlaylist, video_ids: Vec<String>) {
         let (api, tx, ctx) = (Arc::clone(&self.api), self.tx.clone(), self.ctx.clone());
         self.rt.spawn(async move {
             let video_count = video_ids.len();
-            let event = match api.create_playlist(&title, &video_ids).await {
-                Ok(()) => Event::PlaylistCreated { title, video_count },
+            let event = match api.create_playlist(&new, &video_ids).await {
+                Ok(()) => Event::PlaylistCreated {
+                    title: new.title,
+                    video_count,
+                },
                 Err(e) => Event::PlaylistCreateFailed {
-                    title,
+                    new,
                     video_ids,
                     error: format!("{e:#}"),
                 },
@@ -2258,14 +2261,14 @@ impl Backend {
         &self,
         id: String,
         title: String,
-        description: String,
+        description: Option<String>,
         privacy: Option<crate::model::PlaylistPrivacy>,
     ) {
         let (api, tx, ctx) = (Arc::clone(&self.api), self.tx.clone(), self.ctx.clone());
         self.rt.spawn(async move {
             let edit = crate::api::PlaylistEdit::SetMeta {
                 title: (!title.is_empty()).then(|| title.clone()),
-                description: Some(description),
+                description,
                 privacy,
             };
             let event = match api.edit_playlist(&id, edit).await {

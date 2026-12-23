@@ -753,7 +753,7 @@ fn save_as_playlist_row(app: &mut App, ui: &mut egui::Ui, indices: &[usize]) {
                     .map(Path::to_path_buf)
             })
             .collect();
-        app.new_playlist = Some(default_name);
+        app.new_playlist = Some(crate::model::NewPlaylist::named(default_name));
         app.new_playlist_kind = crate::app::NewPlaylistKind::Local { track_paths };
     }
     ui.add_space(8.0);
