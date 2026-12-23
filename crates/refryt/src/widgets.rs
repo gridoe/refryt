@@ -3313,11 +3313,48 @@ pub(crate) fn row_menu(
                 choice = Some(RowAction::GoToArtist(id.to_owned()));
                 mui.close();
             }
-            // There is no real YouTube URL for a local track to copy.
-            if t.local_path.is_none()
-                && menu_item(mui, palette, Icon::Link, "Copy link", None).clicked()
-            {
-                choice = Some(RowAction::CopyLink(t.video_id.clone()));
+            if let Some(copied) = sub_menu(
+                mui,
+                palette,
+                Icon::Copy,
+                "Copy",
+                mui.id().with(("ytm-copy", t.video_id.as_str())),
+                |sui| {
+                    let mut picked = None;
+                    // There is no real YouTube URL for a local track to copy.
+                    if t.local_path.is_none()
+                        && menu_item_plain(sui, palette, "Link", None).clicked()
+                    {
+                        picked = Some(RowAction::CopyLink(t.video_id.clone()));
+                    }
+                    if !t.title.is_empty() && menu_item_plain(sui, palette, "Title", None).clicked()
+                    {
+                        picked = Some(RowAction::CopyText {
+                            text: t.title.clone(),
+                            what: "Title",
+                        });
+                    }
+                    let artists = t.artist_line();
+                    if !artists.is_empty() {
+                        if menu_item_plain(sui, palette, "Artist", None).clicked() {
+                            picked = Some(RowAction::CopyText {
+                                text: artists.clone(),
+                                what: "Artist",
+                            });
+                        }
+                        if !t.title.is_empty()
+                            && menu_item_plain(sui, palette, "Title and artist", None).clicked()
+                        {
+                            picked = Some(RowAction::CopyText {
+                                text: format!("{} - {artists}", t.title),
+                                what: "Title and artist",
+                            });
+                        }
+                    }
+                    picked
+                },
+            ) {
+                choice = Some(copied);
                 mui.close();
             }
             choice
@@ -7046,5 +7083,153 @@ mod tests {
             0,
             "the number stayed under the pointer instead of giving way to the play glyph"
         );
+    }
+
+    #[test]
+    fn song_copy_submenu_returns_link_title_artist_and_both() {
+        use egui::{Event, PointerButton, Pos2};
+
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        egui_extras::install_image_loaders(&ctx);
+        crate::icons::register(&ctx);
+        let palette = crate::theme::Palette::dark();
+        let track = crate::model::Track {
+            video_id: "vid123".into(),
+            title: "Song Title".into(),
+            artists: vec![
+                crate::model::ArtistLink::plain("First"),
+                crate::model::ArtistLink::plain("Second"),
+            ],
+            album: None,
+            album_id: None,
+            duration: Some(120),
+            plays: None,
+            explicit: false,
+            like: crate::model::LikeStatus::Indifferent,
+            in_library: false,
+            library_add: None,
+            library_remove: None,
+            set_video_id: None,
+            thumbnail: None,
+            wide: false,
+            rank: None,
+            trend: crate::model::ChartTrend::Unknown,
+            local_path: None,
+        };
+
+        let target = std::cell::Cell::new(Pos2::ZERO);
+        let copy_row = std::cell::Cell::new(None::<Pos2>);
+        let both_row = std::cell::Cell::new(None::<Pos2>);
+        let labels = std::cell::RefCell::new(Vec::<String>::new());
+        let picked = std::cell::RefCell::new(None::<crate::ui::RowAction>);
+
+        let mut t = 0.0;
+        let mut pass = |events: Vec<Event>| {
+            t += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let mut action = None;
+            let mut frame = ctx.run_ui(input, |ui| {
+                let resp = ui.allocate_response(egui::vec2(200.0, 40.0), Sense::click());
+                target.set(resp.rect.center());
+                action = row_menu(
+                    ui,
+                    &palette,
+                    &resp,
+                    RowMenu {
+                        track: &track,
+                        playlist_id: None,
+                        playlists: &[],
+                        signed_in: false,
+                        queue_index: None,
+                    },
+                );
+            });
+            frame.textures_delta.clear();
+            let mut found = Vec::new();
+            let mut c_pos = None;
+            let mut b_pos = None;
+            fn visit(
+                shape: &egui::Shape,
+                found: &mut Vec<String>,
+                c_pos: &mut Option<Pos2>,
+                b_pos: &mut Option<Pos2>,
+            ) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        let s = t.galley.text().to_owned();
+                        let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                        if s == "Copy" {
+                            *c_pos = Some(rect.center());
+                        }
+                        if s == "Title and artist" {
+                            *b_pos = Some(rect.center());
+                        }
+                        found.push(s);
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        for inner in shapes {
+                            visit(inner, found, c_pos, b_pos);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for shape in &frame.shapes {
+                visit(&shape.shape, &mut found, &mut c_pos, &mut b_pos);
+            }
+            if c_pos.is_some() {
+                copy_row.set(c_pos);
+            }
+            if b_pos.is_some() {
+                both_row.set(b_pos);
+            }
+            *labels.borrow_mut() = found;
+            if action.is_some() {
+                *picked.borrow_mut() = action;
+            }
+        };
+
+        let click = |pos: Pos2, button: PointerButton, pressed: bool| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        pass(vec![]);
+        pass(vec![Event::PointerMoved(target.get())]);
+        pass(vec![click(target.get(), PointerButton::Secondary, true)]);
+        pass(vec![click(target.get(), PointerButton::Secondary, false)]);
+        pass(vec![]);
+        let pos = copy_row
+            .get()
+            .unwrap_or_else(|| panic!("Copy submenu row should appear; saw {:?}", labels.borrow()));
+        pass(vec![Event::PointerMoved(pos)]);
+        pass(vec![Event::PointerMoved(pos)]);
+        for expected in ["Link", "Title", "Artist", "Title and artist"] {
+            assert!(
+                labels.borrow().iter().any(|l| l == expected),
+                "missing {expected:?} in {:?}",
+                labels.borrow()
+            );
+        }
+        let b = both_row.get().expect("Title and artist row should appear");
+        pass(vec![Event::PointerMoved(b)]);
+        pass(vec![click(b, PointerButton::Primary, true)]);
+        pass(vec![click(b, PointerButton::Primary, false)]);
+        assert!(matches!(
+            picked.borrow().as_ref(),
+            Some(crate::ui::RowAction::CopyText { text, what })
+                if text == "Song Title - First, Second" && *what == "Title and artist"
+        ));
     }
 }
