@@ -42,6 +42,11 @@ pub enum Event {
         query: String,
         scope: crate::model::SearchScope,
         results: Vec<Entry>,
+        next: Option<String>,
+    },
+    ScopedSearchMore {
+        token: String,
+        result: Result<crate::innertube::Page, String>,
     },
     ScopedSearchFailed {
         query: String,
@@ -569,6 +574,7 @@ impl Event {
                 | Event::LikedPage { .. }
                 | Event::SearchDone { .. }
                 | Event::ScopedSearchDone { .. }
+                | Event::ScopedSearchMore { result: Ok(_), .. }
                 | Event::ArtistLoaded { .. }
                 | Event::AlbumLoaded { .. }
                 | Event::PlaylistLoaded { .. }
@@ -628,6 +634,9 @@ impl Event {
         match self {
             Event::SearchFailed { error, .. }
             | Event::ScopedSearchFailed { error, .. }
+            | Event::ScopedSearchMore {
+                result: Err(error), ..
+            }
             | Event::SuggestionsFailed { error, .. }
             | Event::DownloadFailed { error, .. }
             | Event::ArtistFailed { error, .. }
@@ -1303,11 +1312,12 @@ impl Backend {
     pub fn search_scoped(&self, query: String, scope: crate::model::SearchScope) {
         let (api, tx, ctx) = (Arc::clone(&self.api), self.tx.clone(), self.ctx.clone());
         self.rt.spawn(async move {
-            let event = match api.search_scoped(&query, scope).await {
-                Ok(results) => Event::ScopedSearchDone {
+            let event = match api.search_page(&query, scope).await {
+                Ok(page) => Event::ScopedSearchDone {
                     query,
                     scope,
-                    results,
+                    results: page.items,
+                    next: page.next,
                 },
                 Err(e) => Event::ScopedSearchFailed {
                     query,
@@ -1316,6 +1326,19 @@ impl Backend {
                 },
             };
             Self::emit(&tx, &ctx, event);
+        });
+    }
+
+    /// The next page of a scoped search. The reply names the `token` it was asked with, so one
+    /// for a list since replaced is told apart.
+    pub fn search_more(&self, token: String, scope: crate::model::SearchScope) {
+        let (api, tx, ctx) = (Arc::clone(&self.api), self.tx.clone(), self.ctx.clone());
+        self.rt.spawn(async move {
+            let result = api
+                .search_next(token.clone(), scope)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            Self::emit(&tx, &ctx, Event::ScopedSearchMore { token, result });
         });
     }
 

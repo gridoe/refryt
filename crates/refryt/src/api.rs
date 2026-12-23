@@ -27,7 +27,10 @@ use ytmapi_rs::parse::{
 use ytmapi_rs::query::AddHistoryItemQuery;
 use ytmapi_rs::query::SearchQuery;
 use ytmapi_rs::query::search::BasicSearch;
-use ytmapi_rs::query::search::{AlbumsFilter, FilteredSearch, FilteredSearchType};
+use ytmapi_rs::query::search::{
+    AlbumsFilter, ArtistsFilter, FilteredSearch, FilteredSearchType, PlaylistsFilter, SongsFilter,
+    VideosFilter,
+};
 use ytmapi_rs::query::song::GetSongTrackingUrlQuery;
 use ytmapi_rs::query::{GetArtistAlbumsQuery, GetArtistQuery};
 
@@ -561,6 +564,50 @@ impl Api {
             })
             .filter(|s| !s.is_empty())
             .collect())
+    }
+
+    /// The first page of [`Self::search_scoped`]'s results with the token for the next, read by
+    /// our own parser as `ytmapi-rs` hands back no token. A reply that can't be read that way
+    /// falls back to the typed search, one page long.
+    pub async fn search_page(
+        &self,
+        query: &str,
+        scope: model::SearchScope,
+    ) -> Result<innertube::Page> {
+        let client = self.client_ref().await?;
+        let json = match &client {
+            ClientRef::NoAuth(yt) => run_scope_json(yt, query, scope).await,
+            ClientRef::Browser(yt) => run_scope_json(yt, query, scope).await,
+        };
+        match json {
+            Ok(json) => {
+                let page = innertube::parse_search_page(&json, scope);
+                if !page.items.is_empty() {
+                    return Ok(page);
+                }
+            }
+            Err(e) => tracing::warn!(error = %format!("{e:#}"), "raw scoped search failed"),
+        }
+        Ok(innertube::Page {
+            items: self.search_scoped(query, scope).await?,
+            next: None,
+        })
+    }
+
+    /// The page after the one that handed out `token`.
+    pub async fn search_next(
+        &self,
+        token: String,
+        scope: model::SearchScope,
+    ) -> Result<innertube::Page> {
+        let query = SearchNextQuery(token);
+        let json = match self.client_ref().await? {
+            ClientRef::NoAuth(yt) => yt.json_query(query).await,
+            ClientRef::Browser(yt) => yt.json_query(query).await,
+        }
+        .map(ytmapi_rs::json::Json::into_inner)
+        .context("could not load more results")?;
+        Ok(innertube::parse_search_page(&json, scope))
     }
 
     /// A dedicated, category-specific search — never called for [`model::SearchScope::All`],
@@ -1889,6 +1936,38 @@ impl BrowseQuery {
 #[derive(Debug)]
 struct RawBrowse;
 
+/// A further page of a search, which its token alone identifies.
+struct SearchNextQuery(String);
+
+impl ytmapi_rs::parse::ParseFrom<SearchNextQuery> for RawBrowse {
+    fn parse_from(
+        _: ytmapi_rs::parse::ProcessedResult<SearchNextQuery>,
+    ) -> ytmapi_rs::Result<Self> {
+        Ok(RawBrowse)
+    }
+}
+
+impl<A: AuthToken> ytmapi_rs::query::Query<A> for SearchNextQuery {
+    type Output = RawBrowse;
+    type Method = ytmapi_rs::query::PostMethod;
+}
+
+impl ytmapi_rs::query::PostQuery for SearchNextQuery {
+    fn header(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut body = serde_json::Map::new();
+        body.insert("continuation".to_owned(), serde_json::json!(self.0));
+        body
+    }
+
+    fn params(&self) -> Vec<(&str, std::borrow::Cow<'_, str>)> {
+        vec![]
+    }
+
+    fn path(&self) -> &str {
+        "search"
+    }
+}
+
 /// The account switcher's list of channels this Google account can browse as.
 struct AccountsListQuery;
 
@@ -2722,6 +2801,22 @@ where
         .await
         .map(ytmapi_rs::json::Json::into_inner)
         .with_context(|| format!("search failed for {query:?}"))
+}
+
+/// The raw reply to a search narrowed to `scope`.
+async fn run_scope_json<A: AuthToken>(
+    yt: &YtMusic<A>,
+    query: &str,
+    scope: model::SearchScope,
+) -> Result<serde_json::Value> {
+    match scope {
+        model::SearchScope::All => run_search_json(yt, query).await,
+        model::SearchScope::Songs => run_filtered_json::<_, SongsFilter>(yt, query).await,
+        model::SearchScope::Videos => run_filtered_json::<_, VideosFilter>(yt, query).await,
+        model::SearchScope::Artists => run_filtered_json::<_, ArtistsFilter>(yt, query).await,
+        model::SearchScope::Albums => run_filtered_json::<_, AlbumsFilter>(yt, query).await,
+        model::SearchScope::Playlists => run_filtered_json::<_, PlaylistsFilter>(yt, query).await,
+    }
 }
 
 /// The raw JSON for an artist page.
