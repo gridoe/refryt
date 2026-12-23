@@ -278,6 +278,12 @@ mod unix {
             let socket = temp_path("second-claim.sock");
             assert!(matches!(claim_at(&lock, &socket), Claim::Primary));
             assert!(matches!(claim_at(&lock, &socket), Claim::Secondary));
+            // Wait for the request it sent, or it could arrive during a later test.
+            let sent = std::time::Instant::now();
+            while !SHOW.swap(false, Ordering::SeqCst) {
+                assert!(sent.elapsed().as_secs() < 5, "the request never arrived");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             let _ = std::fs::remove_file(&socket);
             let _ = std::fs::remove_file(&lock);
         }
