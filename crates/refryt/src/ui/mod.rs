@@ -577,7 +577,12 @@ pub(crate) fn spec_rows<'d>(
     let mut reorder = None;
     // Rows in one list share a height; the queue's are shorter (see `widgets::row_height`).
     let tight = count > 0 && spec(0).tight;
-    let row_h = crate::widgets::row_height(tight, ui.available_width());
+    let compact = count > 0 && spec(0).cells.is_some_and(|c| c.columns.compact);
+    let row_h = if compact {
+        song_table::COMPACT_ROW_H
+    } else {
+        crate::widgets::row_height(tight, ui.available_width())
+    };
     let drawn = virtual_rows(ui, row_h, count, |ui, i| {
         let s = spec(i);
         let like = row_like(&s, liked);

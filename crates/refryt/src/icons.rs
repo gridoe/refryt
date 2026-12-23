@@ -19,6 +19,7 @@ macro_rules! icons {
 }
 
 icons! {
+    AlignJustify => "align-justify",
     ArrowDownAZ => "arrow-down-a-z",
     ArrowDownZA => "arrow-down-z-a",
     ArrowUpDown => "arrow-up-down",
@@ -47,6 +48,7 @@ icons! {
     Laptop => "laptop",
     Library => "library",
     Link => "link",
+    List => "list",
     ListPlus => "list-plus",
     ListStart => "list-start",
     ListX => "list-x",

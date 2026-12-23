@@ -26,7 +26,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
             },
         );
         ui.add_space(10.0);
-        song_table::skeleton(ui, &app.palette, 8);
+        song_table::skeleton(ui, &app.palette, 8, app.settings.playlist_compact);
         return;
     }
     if let Some(err) = app.playlist_error.clone() {
@@ -222,28 +222,39 @@ fn suggestions(app: &mut App, ui: &mut egui::Ui) {
 /// The sort icon, painted right on the header's own Play/Save/••• baseline, just past the
 /// last of them, rather than as a separate labelled row above the track list. Client-side
 /// only — the playlist endpoints take no sort of their own, see [`PlaylistSort`]'s own doc
-/// comment.
-fn sort_control(app: &mut App, ui: &mut egui::Ui, anchor: egui::Pos2) -> f32 {
-    const OPTIONS: &[PlaylistSort] = &PlaylistSort::ALL;
+/// comment. Under the orders, how the rows are drawn; a mix, with no order to choose, has
+/// only that.
+fn sort_control(app: &mut App, ui: &mut egui::Ui, anchor: egui::Pos2, sortable: bool) -> f32 {
+    let options: &[PlaylistSort] = if sortable { &PlaylistSort::ALL } else { &[] };
     let rect = egui::Rect::from_min_size(anchor + egui::vec2(10.0, -15.0), egui::vec2(260.0, 30.0));
     let mut cui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    let labels: Vec<&'static str> = OPTIONS.iter().map(|s| s.label()).collect();
-    if let Some(i) = widgets::icon_dropdown(
+    let labels: Vec<&'static str> = options.iter().map(|s| s.label()).collect();
+    let compact = app.settings.playlist_compact;
+    let icon = if sortable {
+        crate::icons::Icon::ArrowUpDown
+    } else {
+        crate::icons::Icon::ListMusic
+    };
+    let (sort, view) = widgets::view_dropdown(
         &mut cui,
         &app.palette,
         ui.id().with("playlist-sort-dropdown"),
-        crate::icons::Icon::ArrowUpDown,
-        // Plain, at rest, either way — the popup's own tick is where "sorted" shows,
-        // not a second indicator glued to the trigger icon.
-        false,
+        icon,
         app.playlist_sort.label(),
         &labels,
-    ) {
-        app.sort_playlist(OPTIONS[i]);
+        &["List", "Compact"],
+        usize::from(compact),
+    );
+    if let Some(i) = sort {
+        app.sort_playlist(options[i]);
+    }
+    if let Some(i) = view {
+        let ctx = ui.ctx().clone();
+        app.update_settings(&ctx, |s| s.playlist_compact = i == 1);
     }
     if app.playlist_sort_pending {
         cui.add_space(6.0);
@@ -467,12 +478,8 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
     }
     if let Some(anchor) = out.controls_end {
         // A mix/radio playlist has no fixed track list to sort — see `Playlist::is_expanding`'s
-        // own doc comment — so the control simply doesn't render for one.
-        let used = if is_expanding {
-            anchor.x
-        } else {
-            sort_control(app, ui, anchor)
-        };
+        // own doc comment — so its control offers the views alone.
+        let used = sort_control(app, ui, anchor, !is_expanding);
         let right = ui.max_rect().right() - SEARCH_INSET;
         app.playlist_search
             .show(ui, &app.palette, right, anchor.y, right - used - 12.0);
@@ -550,11 +557,12 @@ fn track_list(app: &mut App, ui: &mut egui::Ui) {
     }
     if shown > 0 {
         let clock = !(signed_in && widgets::shares_corner(ui.available_width()));
-        if let Some(sort) = song_table::header(ui, &app.palette, sortable, clock) {
+        let compact = app.settings.playlist_compact;
+        if let Some(sort) = song_table::header(ui, &app.palette, sortable, clock, compact) {
             app.sort_playlist(sort);
         }
     }
-    let columns = song_table::columns(ui.available_width());
+    let columns = song_table::columns(ui.available_width(), app.settings.playlist_compact);
     // A drag between two matches would say nothing about the songs hidden between them.
     let movable = app.playlist_sort == PlaylistSort::Default && !filtering;
     let clicked = {
@@ -598,11 +606,12 @@ fn track_list(app: &mut App, ui: &mut egui::Ui) {
                     signed_in,
                     // Where the album has a column it leaves the credits.
                     columns.album.is_some(),
-                    false,
+                    columns.compact,
                     liked_music,
                 );
                 spec.cells = Some(Cells {
                     columns,
+                    artist: song_table::artist_cell(t),
                     album: song_table::album_cell(t),
                     movable,
                 });
