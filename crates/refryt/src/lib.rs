@@ -69,6 +69,10 @@ pub mod queue;
 pub mod search_history;
 pub mod settings;
 pub mod sleep_timer;
+/// Windows: Snap Layouts on the maximise button. Its bookkeeping is built on every platform under
+/// test.
+#[cfg(any(target_os = "windows", test))]
+pub mod snap;
 pub mod song_cache;
 pub mod stats;
 /// Sway on Wayland: hiding the app's own window to the tray and back through the scratchpad.

@@ -134,6 +134,7 @@ tao = "0.37"
 # redirection surface that lets the transparent shell show the desktop.
 # `-NetworkManagement_IpHelper` and `-Networking_WinSock` are `network.rs`: the default gateway
 # and its hardware address, which tell one network from another for the cast setting.
+# `-UI_Input_KeyboardAndMouse` is `snap.rs`'s mouse capture and leave tracking.
 windows-sys = { version = "=0.52.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -144,6 +145,7 @@ windows-sys = { version = "=0.52.0", features = [
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Controls",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

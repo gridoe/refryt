@@ -318,7 +318,10 @@ pub fn window_buttons(ui: &mut Ui, palette: &Palette) -> bool {
         Icon::WindowMaximize
     };
     let close_clicked = window_button(ui, palette, Icon::WindowClose, true).clicked();
-    if window_button(ui, palette, max_glyph, false).clicked() {
+    let maximise = window_button(ui, palette, max_glyph, false);
+    #[cfg(any(target_os = "windows", test))]
+    crate::snap::record(ui, &maximise);
+    if maximise.clicked() {
         ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
     }
     if window_button(ui, palette, Icon::WindowMinimize, false).clicked() {
