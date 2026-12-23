@@ -22,6 +22,7 @@ pub mod browser_cookies;
 pub mod cast;
 pub mod changelog;
 pub mod chrome;
+pub mod cover_cache;
 pub mod crash;
 pub mod discord;
 pub mod downloads;

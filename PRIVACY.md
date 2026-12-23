@@ -11,7 +11,9 @@ Settings, themes, the queue, the sign-in session, the log and crash reports, in
 `~/Library/Application Support/refryt` on macOS and
 `~/.var/app/io.github.gridoe.refryt/config/refryt` in the Flatpak. The session is stored with
 owner-only permissions. Songs downloaded for offline play go to a `refryt` folder in your Music
-folder. Uninstalling the app leaves both; delete them to remove the data.
+folder. Covers you've seen, and songs if you turn on keeping them, are cached in `refryt` in
+your system's cache folder. Uninstalling the app leaves all of these; delete them to remove the
+data.
 
 ## What it connects to
 

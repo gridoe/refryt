@@ -4925,6 +4925,7 @@ impl App {
         tracing::info!("online again: reloading what failed");
         self.offline = false;
         self.offline_probe_at = None;
+        self.images.forget_failures();
         if matches!(self.auth, crate::auth::AuthState::Failed(_))
             && self.backend.is_signed_in_sync()
         {
