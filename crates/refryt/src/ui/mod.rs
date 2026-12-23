@@ -2079,7 +2079,7 @@ pub(crate) fn header_tint(
         ctx.animate_bool_with_time_and_easing(
             egui::Id::new(("header-tint", part, art_url)),
             ready,
-            HEADER_TINT_SECS,
+            widgets::anim_time(HEADER_TINT_SECS),
             egui::emath::easing::cubic_in_out,
         )
     };
@@ -2236,7 +2236,7 @@ pub(crate) fn page_header(
     let art_shown = ui.ctx().animate_bool_with_time_and_easing(
         egui::Id::new(("header-art", h.art_url)),
         art.is_some(),
-        HEADER_ART_SECS,
+        widgets::anim_time(HEADER_ART_SECS),
         egui::emath::easing::cubic_in_out,
     );
     if art.is_none() && h.art_url.is_some() {

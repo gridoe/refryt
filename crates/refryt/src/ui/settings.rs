@@ -375,6 +375,7 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
     let mut compositor_corners = app.settings.compositor_corners;
     let mut scroll_fades = app.settings.scroll_fades;
     let mut scrollbars = app.settings.scrollbars;
+    let mut reduce_motion = app.settings.reduce_motion;
     widgets::setting_group(ui, &p, Some("Window"), |ui, g| {
         // A slider, not chips: transparency is a continuum, and four names only ever made
         // the setting look like a choice of four windows.
@@ -496,6 +497,15 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
             g,
             ui,
             &p,
+            "setting-reduce-motion",
+            "Reduce motion",
+            "Turns off hover fades, page transitions and other animations.",
+            &mut reduce_motion,
+        );
+        toggle_row(
+            g,
+            ui,
+            &p,
             "setting-adaptive-art-color",
             "Adaptive colour",
             "Tints album and playlist headers and now-playing to match the cover.",
@@ -516,6 +526,7 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
         s.compositor_corners = compositor_corners;
         s.scroll_fades = scroll_fades;
         s.scrollbars = scrollbars;
+        s.reduce_motion = reduce_motion;
     });
 }
 

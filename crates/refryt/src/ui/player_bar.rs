@@ -241,9 +241,11 @@ pub fn player_bar(app: &mut App, ui: &mut egui::Ui) {
     // Hovering the playing song's cover offers the fullscreen view: the cover dims and an expand
     // glyph appears on it. A primary click opens it; the right-click menu is unchanged.
     if app.now.track.is_some() {
-        let t = ui
-            .ctx()
-            .animate_bool_with_time(art_hit.id.with("hover"), art_hit.hovered(), 0.12);
+        let t = ui.ctx().animate_bool_with_time(
+            art_hit.id.with("hover"),
+            art_hit.hovered(),
+            widgets::anim_time(0.12),
+        );
         if t > 0.0 {
             ui.painter().rect_filled(
                 art,

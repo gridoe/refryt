@@ -57,10 +57,15 @@ pub(crate) fn screen(app: &mut App, ui: &mut Ui, maximized: bool) {
     if app.logo.is_none() {
         app.logo = crate::logo_texture(ui.ctx());
     }
+    let still = crate::widgets::reduced_motion();
     if let Some(logo) = &app.logo {
-        let t = ui.input(|i| i.time);
-        let phase = (t * std::f64::consts::TAU / PULSE_PERIOD).sin();
-        let alpha = ((0.55 + 0.45 * phase) * 255.0) as u8;
+        let alpha = if still {
+            255
+        } else {
+            let t = ui.input(|i| i.time);
+            let phase = (t * std::f64::consts::TAU / PULSE_PERIOD).sin();
+            ((0.55 + 0.45 * phase) * 255.0) as u8
+        };
         ui.painter().image(
             logo.id(),
             Rect::from_center_size(rect.center(), Vec2::splat(LOGO)),
@@ -71,5 +76,7 @@ pub(crate) fn screen(app: &mut App, ui: &mut Ui, maximized: bool) {
 
     // The pulse is the only thing moving; without a steady request the app would idle between
     // frames and the fade would step once per event instead.
-    ui.ctx().request_repaint_after(Duration::from_millis(16));
+    if !still {
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
+    }
 }
