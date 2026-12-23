@@ -20,6 +20,8 @@ const GLYPH: f32 = 16.0;
 pub(crate) struct Search {
     open: bool,
     query: String,
+    /// Asked for from the keyboard: take the caret when next drawn.
+    focus: bool,
     /// A later page could not be fetched: stop asking, and say the search is partial.
     pub(crate) failed: bool,
     /// The last answer and what it was for, so a long list is matched once rather than every
@@ -53,6 +55,12 @@ impl Search {
         Some(&self.found)
     }
 
+    /// Open the field with the caret in it, and what it holds selected.
+    pub(crate) fn focus(&mut self) {
+        self.open = true;
+        self.focus = true;
+    }
+
     fn clear(&mut self) {
         self.query.clear();
         self.failed = false;
@@ -75,6 +83,16 @@ impl Search {
         } else {
             OPEN_SECS
         };
+        if std::mem::take(&mut self.focus) {
+            use egui::text::{CCursor, CCursorRange};
+            let all = CCursorRange::two(CCursor::new(0), CCursor::new(self.query.chars().count()));
+            let mut state =
+                egui::text_edit::TextEditState::load(ui.ctx(), field_id).unwrap_or_default();
+            state.cursor.set_char_range(Some(all));
+            state.store(ui.ctx(), field_id);
+            ui.memory_mut(|m| m.request_focus(field_id));
+            ui.ctx().request_repaint();
+        }
         let open = self.open || !self.query.is_empty();
         let t = ui.ctx().animate_bool_with_time_and_easing(
             id,
@@ -89,7 +107,7 @@ impl Search {
             );
             let mut button = ui.new_child(egui::UiBuilder::new().max_rect(rect));
             if widgets::icon_button(&mut button, palette, Icon::Search, BUTTON - 14.0, false)
-                .hint("Search in playlist")
+                .hint(crate::ui::tips::search_in_playlist())
                 .clicked()
             {
                 self.open = true;
@@ -320,5 +338,15 @@ mod tests {
         escape();
         assert!(!open());
         assert_eq!(search.borrow().query, "");
+
+        // Ctrl+F opens it ready to type in, and pressed again selects what is there.
+        search.borrow_mut().focus();
+        frame(Vec::new());
+        frame(vec![egui::Event::Text("one".to_owned())]);
+        assert_eq!(search.borrow().query, "one");
+        search.borrow_mut().focus();
+        frame(Vec::new());
+        frame(vec![egui::Event::Text("two".to_owned())]);
+        assert_eq!(search.borrow().query, "two");
     }
 }

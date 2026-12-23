@@ -20,6 +20,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("⌘/Ctrl + S", "Shuffle"),
     ("⌘/Ctrl + R", "Repeat"),
     ("⌘/Ctrl + K", "Focus search"),
+    ("⌘/Ctrl + F", "Search in playlist"),
     ("F1  or  ?", "This help"),
     ("F2", "Performance overlay"),
 ];
@@ -31,7 +32,6 @@ const PLATFORM_SHORTCUTS: &[(&str, &str)] = &[
     ("⌘ + ← / →", "Previous / next track"),
     ("⌘ + ↑ / ↓", "Volume up / down"),
     ("⌘ + 1 / 2 / 3 / 4", "Home, Explore, Library, History"),
-    ("⌘ + F", "Focus search"),
     ("⌘ + ,", "Settings"),
     ("⌘ + M  /  ⌘ + W", "Minimize / close window"),
 ];

@@ -3847,6 +3847,10 @@ pub(crate) mod tips {
         format!("Shuffle: {} ({}+S)", if on { "on" } else { "off" }, ctrl())
     }
 
+    pub(crate) fn search_in_playlist() -> String {
+        format!("Search in playlist ({}+F)", ctrl())
+    }
+
     pub(crate) fn repeat(mode: RepeatMode) -> String {
         let mode = match mode {
             RepeatMode::Off => "off",
