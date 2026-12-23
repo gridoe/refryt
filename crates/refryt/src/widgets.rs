@@ -3195,13 +3195,11 @@ pub(crate) fn row_menu(
                 .filter(|p| p.editable && p.source == wanted_source)
                 .collect();
             let removable = menu.playlist_id.zip(t.set_video_id.as_deref());
-            // A download item shows for every YouTube song, so the block is there whenever the
-            // song is one, or has a library or playlist move to offer.
-            if token.is_some()
-                || t.local_path.is_none()
-                || !targets.is_empty()
-                || removable.is_some()
-            {
+            let is_local = t.local_path.is_some();
+            let can_save_to_playlist = is_local || menu.signed_in;
+            // A download item shows for every YouTube song, and "Save to playlist" shows
+            // whenever signed in (or for a local song), even with no playlists yet.
+            if token.is_some() || !is_local || can_save_to_playlist || removable.is_some() {
                 menu_divider(mui, palette);
             }
             if token.is_some()
@@ -3256,8 +3254,8 @@ pub(crate) fn row_menu(
                     mui.close();
                 }
             }
-            if !targets.is_empty()
-                && let Some(playlist_id) = sub_menu(
+            if can_save_to_playlist
+                && let Some(pick) = sub_menu(
                     mui,
                     palette,
                     Icon::Plus,
@@ -3265,23 +3263,43 @@ pub(crate) fn row_menu(
                     mui.id().with(("ytm-save-to", t.video_id.as_str())),
                     |sui| {
                         let mut picked = None;
-                        egui::ScrollArea::vertical()
-                            .id_salt("save-to-scroll")
-                            .max_height(320.0)
-                            .show(sui, |sui| {
-                                for pl in targets {
-                                    if menu_item_plain(sui, palette, &pl.title, None).clicked() {
-                                        picked = Some(pl.id.clone());
+                        if menu_item(sui, palette, Icon::Plus, "New playlist", None).clicked() {
+                            picked = Some(None);
+                        }
+                        if !targets.is_empty() {
+                            menu_divider(sui, palette);
+                            egui::ScrollArea::vertical()
+                                .id_salt("save-to-scroll")
+                                .max_height(320.0)
+                                .show(sui, |sui| {
+                                    for pl in targets {
+                                        if menu_item_plain(sui, palette, &pl.title, None).clicked()
+                                        {
+                                            picked = Some(Some(pl.id.clone()));
+                                        }
                                     }
-                                }
-                            });
+                                });
+                        }
                         picked
                     },
                 )
             {
-                choice = Some(RowAction::SaveToPlaylist {
-                    playlist_id,
-                    video_id: t.video_id.clone(),
+                choice = Some(match pick {
+                    Some(playlist_id) => RowAction::SaveToPlaylist {
+                        playlist_id,
+                        video_id: t.video_id.clone(),
+                    },
+                    None => {
+                        let id = t
+                            .local_path
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| t.video_id.clone());
+                        RowAction::SaveToNewPlaylist {
+                            local: is_local,
+                            video_ids: vec![id],
+                        }
+                    }
                 });
                 mui.close();
             }
@@ -3522,11 +3540,13 @@ pub(crate) fn page_menu(
             }
 
             // Keeping it.
+            let is_local = wanted_source == crate::model::PlaylistSource::Local;
+            let can_save_to_playlist = has_tracks && (is_local || menu.signed_in);
             let save_as_new = menu.save_as_new.filter(|_| has_tracks);
             groups.start(
                 mui,
                 palette,
-                save_as_new.is_some() || downloadable || (has_tracks && !targets.is_empty()),
+                save_as_new.is_some() || downloadable || can_save_to_playlist,
             );
             if let Some(title) = save_as_new
                 && menu_item(mui, palette, Icon::ListPlus, "Save as playlist", None).clicked()
@@ -3551,9 +3571,8 @@ pub(crate) fn page_menu(
                     mui.close();
                 }
             }
-            if !targets.is_empty()
-                && has_tracks
-                && let Some((playlist_id, title)) = sub_menu(
+            if can_save_to_playlist
+                && let Some(pick) = sub_menu(
                     mui,
                     palette,
                     Icon::Plus,
@@ -3561,30 +3580,59 @@ pub(crate) fn page_menu(
                     mui.id().with(("ytm-page-save-to", menu.page_id)),
                     |sui| {
                         let mut picked = None;
-                        egui::ScrollArea::vertical()
-                            .id_salt(("ytm-page-save-scroll", menu.page_id))
-                            .max_height(320.0)
-                            .show(sui, |sui| {
-                                for pl in targets {
-                                    if menu_item_plain(sui, palette, &pl.title, None).clicked() {
-                                        picked = Some((pl.id.clone(), pl.title.clone()));
+                        if menu_item(sui, palette, Icon::Plus, "New playlist", None).clicked() {
+                            picked = Some(None);
+                        }
+                        if !targets.is_empty() {
+                            menu_divider(sui, palette);
+                            egui::ScrollArea::vertical()
+                                .id_salt(("ytm-page-save-scroll", menu.page_id))
+                                .max_height(320.0)
+                                .show(sui, |sui| {
+                                    for pl in targets {
+                                        if menu_item_plain(sui, palette, &pl.title, None).clicked()
+                                        {
+                                            picked = Some(Some((pl.id.clone(), pl.title.clone())));
+                                        }
                                     }
-                                }
-                            });
+                                });
+                        }
                         picked
                     },
                 )
             {
-                choice = match later(super::ui::PageThen::SaveToPlaylist {
-                    playlist_id: playlist_id.clone(),
-                    title: title.clone(),
-                }) {
-                    Some(deferred) => Some(deferred),
-                    None => Some(RowAction::PageSaveToPlaylist {
-                        playlist_id,
-                        title,
-                        video_ids: menu.tracks.iter().map(|t| t.video_id.clone()).collect(),
-                    }),
+                choice = match pick {
+                    Some((playlist_id, title)) => match later(super::ui::PageThen::SaveToPlaylist {
+                        playlist_id: playlist_id.clone(),
+                        title: title.clone(),
+                    }) {
+                        Some(deferred) => Some(deferred),
+                        None => Some(RowAction::PageSaveToPlaylist {
+                            playlist_id,
+                            title,
+                            video_ids: menu.tracks.iter().map(|t| t.video_id.clone()).collect(),
+                        }),
+                    },
+                    None => later(super::ui::PageThen::SaveToNewPlaylist { local: is_local })
+                        .or_else(|| {
+                            Some(RowAction::SaveToNewPlaylist {
+                                local: is_local,
+                                video_ids: menu
+                                    .tracks
+                                    .iter()
+                                    .map(|t| {
+                                        if is_local {
+                                            t.local_path
+                                                .as_ref()
+                                                .map(|p| p.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| t.video_id.clone())
+                                        } else {
+                                            t.video_id.clone()
+                                        }
+                                    })
+                                    .collect(),
+                            })
+                        }),
                 };
                 mui.close();
             }
@@ -7230,6 +7278,125 @@ mod tests {
             picked.borrow().as_ref(),
             Some(crate::ui::RowAction::CopyText { text, what })
                 if text == "Song Title - First, Second" && *what == "Title and artist"
+        ));
+    }
+
+    #[test]
+    fn save_to_playlist_offers_new_playlist_when_signed_in_with_no_playlists() {
+        use egui::{Event, PointerButton, Pos2};
+
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        egui_extras::install_image_loaders(&ctx);
+        crate::icons::register(&ctx);
+        let palette = crate::theme::Palette::dark();
+        let track = crate::model::Track {
+            video_id: "vid999".into(),
+            title: "Track".into(),
+            artists: vec![crate::model::ArtistLink::plain("Artist")],
+            album: None,
+            album_id: None,
+            duration: Some(90),
+            plays: None,
+            explicit: false,
+            like: crate::model::LikeStatus::Indifferent,
+            in_library: false,
+            library_add: None,
+            library_remove: None,
+            set_video_id: None,
+            thumbnail: None,
+            wide: false,
+            rank: None,
+            trend: crate::model::ChartTrend::Unknown,
+            local_path: None,
+        };
+
+        let target = std::cell::Cell::new(Pos2::ZERO);
+        let save_row = std::cell::Cell::new(None::<Pos2>);
+        let new_row = std::cell::Cell::new(None::<Pos2>);
+        let picked = std::cell::RefCell::new(None::<crate::ui::RowAction>);
+        let mut t = 0.0;
+        let mut pass = |events: Vec<Event>| {
+            t += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let mut action = None;
+            let mut frame = ctx.run_ui(input, |ui| {
+                let resp = ui.allocate_response(egui::vec2(200.0, 40.0), Sense::click());
+                target.set(resp.rect.center());
+                action = row_menu(
+                    ui,
+                    &palette,
+                    &resp,
+                    RowMenu {
+                        track: &track,
+                        playlist_id: None,
+                        playlists: &[],
+                        signed_in: true,
+                        queue_index: None,
+                    },
+                );
+            });
+            frame.textures_delta.clear();
+            fn visit(
+                shape: &egui::Shape,
+                save_row: &std::cell::Cell<Option<Pos2>>,
+                new_row: &std::cell::Cell<Option<Pos2>>,
+            ) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                        if t.galley.text() == "Save to playlist" {
+                            save_row.set(Some(rect.center()));
+                        } else if t.galley.text() == "New playlist" {
+                            new_row.set(Some(rect.center()));
+                        }
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        for inner in shapes {
+                            visit(inner, save_row, new_row);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for shape in &frame.shapes {
+                visit(&shape.shape, &save_row, &new_row);
+            }
+            if action.is_some() {
+                *picked.borrow_mut() = action;
+            }
+        };
+        let click = |pos: Pos2, button: PointerButton, pressed: bool| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        pass(vec![]);
+        pass(vec![Event::PointerMoved(target.get())]);
+        pass(vec![click(target.get(), PointerButton::Secondary, true)]);
+        pass(vec![click(target.get(), PointerButton::Secondary, false)]);
+        pass(vec![]);
+        let s = save_row.get().expect("Save to playlist should appear");
+        pass(vec![Event::PointerMoved(s)]);
+        pass(vec![Event::PointerMoved(s)]);
+        let n = new_row.get().expect("New playlist should appear");
+        pass(vec![Event::PointerMoved(n)]);
+        pass(vec![click(n, PointerButton::Primary, true)]);
+        pass(vec![click(n, PointerButton::Primary, false)]);
+        assert!(matches!(
+            picked.borrow().as_ref(),
+            Some(crate::ui::RowAction::SaveToNewPlaylist { local: false, video_ids })
+                if video_ids == &["vid999"]
         ));
     }
 }

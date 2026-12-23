@@ -1429,9 +1429,10 @@ impl Api {
     }
 
     /// Create a playlist. Signed in only; private, as YouTube's own default is.
-    pub async fn create_playlist(&self, title: &str) -> Result<()> {
+    pub async fn create_playlist(&self, title: &str, video_ids: &[String]) -> Result<()> {
         let query = CreatePlaylistQuery {
             title: title.to_owned(),
+            video_ids: video_ids.to_vec(),
         };
         let json = match self.client_ref().await? {
             ClientRef::NoAuth(_) => anyhow::bail!("sign in to make playlists"),
@@ -2348,6 +2349,20 @@ impl ytmapi_rs::query::PostQuery for SubscribeQuery {
 /// A new playlist. `privacyStatus` is required and YouTube's own default is private.
 struct CreatePlaylistQuery {
     title: String,
+    video_ids: Vec<String>,
+}
+
+fn create_playlist_body(
+    title: &str,
+    video_ids: &[String],
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut body = serde_json::Map::new();
+    body.insert("title".to_owned(), serde_json::json!(title));
+    body.insert("privacyStatus".to_owned(), serde_json::json!("PRIVATE"));
+    if !video_ids.is_empty() {
+        body.insert("videoIds".to_owned(), serde_json::json!(video_ids));
+    }
+    body
 }
 
 impl ytmapi_rs::parse::ParseFrom<CreatePlaylistQuery> for RawBrowse {
@@ -2365,10 +2380,7 @@ impl<A: AuthToken> ytmapi_rs::query::Query<A> for CreatePlaylistQuery {
 
 impl ytmapi_rs::query::PostQuery for CreatePlaylistQuery {
     fn header(&self) -> serde_json::Map<String, serde_json::Value> {
-        let mut body = serde_json::Map::new();
-        body.insert("title".to_owned(), serde_json::json!(self.title));
-        body.insert("privacyStatus".to_owned(), serde_json::json!("PRIVATE"));
-        body
+        create_playlist_body(&self.title, &self.video_ids)
     }
 
     fn params(&self) -> Vec<(&str, std::borrow::Cow<'_, str>)> {
@@ -3348,5 +3360,19 @@ mod tests {
             1,
             "no token means the bare body, exactly as before"
         );
+    }
+
+    #[test]
+    fn create_playlist_body_carries_video_ids_only_when_given() {
+        let empty = create_playlist_body("Mix", &[]);
+        assert_eq!(empty.get("title"), Some(&serde_json::json!("Mix")));
+        assert_eq!(
+            empty.get("privacyStatus"),
+            Some(&serde_json::json!("PRIVATE"))
+        );
+        assert!(empty.get("videoIds").is_none());
+
+        let with = create_playlist_body("Mix", &["v1".into(), "v2".into()]);
+        assert_eq!(with.get("videoIds"), Some(&serde_json::json!(["v1", "v2"])));
     }
 }
