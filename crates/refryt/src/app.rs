@@ -5964,7 +5964,7 @@ impl App {
                 Event::PlaylistMoreFailed { id, error } if self.playlist_is_for(&id) => {
                     tracing::warn!(%id, %error, "could not load another playlist page");
                     if let Some(playlist) = self.playlist.as_mut() {
-                        playlist.tracks.loading = false;
+                        playlist.tracks.fail();
                     }
                     // The chain that was fetching the rest of the playlist to sort it broke —
                     // leave what's loaded in its current order rather than retrying forever.
@@ -6130,12 +6130,10 @@ impl App {
                 Event::LibraryMoreFailed { section, error } => {
                     tracing::warn!(?section, %error, "could not load another library page");
                     match section {
-                        crate::api::LibrarySection::Songs => self.library.songs.loading = false,
-                        crate::api::LibrarySection::Artists => self.library.artists.loading = false,
-                        crate::api::LibrarySection::Albums => self.library.albums.loading = false,
-                        crate::api::LibrarySection::Playlists => {
-                            self.library.playlists.loading = false
-                        }
+                        crate::api::LibrarySection::Songs => self.library.songs.fail(),
+                        crate::api::LibrarySection::Artists => self.library.artists.fail(),
+                        crate::api::LibrarySection::Albums => self.library.albums.fail(),
+                        crate::api::LibrarySection::Playlists => self.library.playlists.fail(),
                     }
                 }
                 Event::LibraryFailed { error, epoch } if epoch == self.account_epoch => {
