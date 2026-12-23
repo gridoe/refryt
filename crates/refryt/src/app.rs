@@ -2291,6 +2291,10 @@ impl App {
         let media = crate::media::Media::new(cc.egui_ctx.clone(), window_hwnd(cc));
         #[cfg(target_os = "windows")]
         crate::taskbar::install(cc, &cc.egui_ctx);
+        #[cfg(target_os = "windows")]
+        if !decorated {
+            crate::snap::install(cc, &cc.egui_ctx);
+        }
         // libmpv is initialised on the first play, not here — see `Player`.
         let player = Some(Player::new());
         // A stored session is only a claim until YouTube confirms it — cookies expire between
