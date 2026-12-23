@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use egui::{ColorImage, TextureHandle, TextureOptions};
 
@@ -28,6 +29,9 @@ const MAX_ENTRIES: usize = 600;
 
 /// Ceiling on concurrent fetches, so flinging through a list does not open hundreds of sockets.
 const MAX_INFLIGHT: usize = 8;
+
+/// How long a cover that would not load is left alone before it is asked for again.
+const RETRY_FAILED_AFTER: Duration = Duration::from_secs(60);
 
 /// Dominant colours are three bytes each and independent of the size the art was fetched at, so
 /// they live in their own map and are pruned against the slots.
@@ -65,8 +69,9 @@ impl std::fmt::Debug for Loaded {
 enum State {
     Loading,
     Ready(TextureHandle),
-    /// Remembered so a broken URL is not retried on every single frame.
-    Failed,
+    /// Remembered so a broken URL is not retried on every single frame, only after
+    /// [`RETRY_FAILED_AFTER`].
+    Failed(Instant),
 }
 
 struct Slot {
@@ -177,10 +182,11 @@ impl Images {
         let key: Key = (Arc::clone(url), px, wide);
 
         match self.slots.get_mut(&key) {
-            Some(slot) => {
+            Some(slot) if !matches!(slot.state, State::Failed(at) if at.elapsed() >= RETRY_FAILED_AFTER) =>
+            {
                 slot.used = self.tick;
             }
-            None => {
+            _ => {
                 if self.inflight >= MAX_INFLIGHT {
                     // Try again on a later frame; the row is still visible so it will ask again.
                     return None;
@@ -245,13 +251,19 @@ impl Images {
         if let Some(old) = self.slots.insert(
             (url, px, wide),
             Slot {
-                state: State::Failed,
+                state: State::Failed(Instant::now()),
                 bytes: 0,
                 used,
             },
         ) {
             self.bytes -= old.bytes;
         }
+    }
+
+    /// The connection is back: let every cover that failed be asked for again now.
+    pub fn forget_failures(&mut self) {
+        self.slots
+            .retain(|_, slot| !matches!(slot.state, State::Failed(_)));
     }
 
     /// Drop the least recently asked-for entries until the cache is back inside both budgets.
@@ -695,6 +707,27 @@ mod tests {
             images.texture(&url, 64, |_, _, _, _| asked += 1);
         }
         assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn a_failed_cover_is_asked_for_again_later_or_once_back_online() {
+        let mut images = Images::new();
+        let url: Arc<str> = Arc::from("https://x/broken=w60-h60");
+        let mut asked = 0;
+        images.texture(&url, 64, |_, _, _, _| asked += 1);
+        images.mark_failed(Arc::clone(&url), 64, false);
+        for slot in images.slots.values_mut() {
+            slot.state = State::Failed(Instant::now() - RETRY_FAILED_AFTER);
+        }
+        images.texture(&url, 64, |_, _, _, _| asked += 1);
+        images.texture(&url, 64, |_, _, _, _| asked += 1);
+        assert_eq!(asked, 2, "retried once, not every frame");
+        assert_eq!(images.inflight(), 1);
+
+        images.mark_failed(Arc::clone(&url), 64, false);
+        images.forget_failures();
+        images.texture(&url, 64, |_, _, _, _| asked += 1);
+        assert_eq!(asked, 3);
     }
 
     fn solid(r: u8, g: u8, b: u8, n: usize) -> Vec<u8> {

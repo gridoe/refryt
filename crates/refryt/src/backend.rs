@@ -938,6 +938,8 @@ pub struct Backend {
     downloads: Arc<std::sync::Mutex<std::collections::HashMap<String, std::path::PathBuf>>>,
     /// Songs kept on disk as they stream, when caching is on.
     song_cache: Arc<crate::song_cache::SongCache>,
+    /// Covers kept on disk between launches.
+    covers: crate::cover_cache::CoverCache,
 }
 
 impl Drop for Backend {
@@ -1038,6 +1040,14 @@ impl Backend {
                 .with_session(api.ytdlp_session()),
         );
 
+        let covers = crate::cover_cache::CoverCache::in_cache_folder();
+        let prune = covers.clone();
+        rt.spawn(async move {
+            // After the first screen's covers, which want the disk more.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let _ = tokio::task::spawn_blocking(move || prune.prune()).await;
+        });
+
         Ok(Self {
             rt,
             http: crate::http::client()
@@ -1054,6 +1064,7 @@ impl Backend {
             current_stream,
             downloads: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             song_cache: Arc::new(crate::song_cache::SongCache::new()),
+            covers,
         })
     }
 
@@ -3038,30 +3049,54 @@ impl Backend {
         url: String,
         px: u32,
         wide: bool,
-        decode: impl FnOnce(&[u8]) -> anyhow::Result<(egui::ColorImage, [u8; 3])> + Send + 'static,
+        decode: impl Fn(&[u8]) -> anyhow::Result<(egui::ColorImage, [u8; 3])> + Send + 'static,
     ) {
         let (tx, ctx, http) = (self.tx.clone(), self.ctx.clone(), self.http.clone());
+        let covers = self.covers.clone();
         self.rt.spawn(async move {
-            let event = match fetch_bytes(&http, &url).await {
-                Ok(bytes) => match decode(&bytes) {
-                    Ok((image, dominant)) => Event::ImageReady(Box::new(images::Loaded {
-                        url: key,
-                        px,
-                        wide,
-                        image,
-                        dominant,
-                    })),
-                    Err(e) => {
-                        debug!(%url, error = %e, "cover decode failed");
-                        Event::ImageFailed(key, px, wide)
-                    }
-                },
-                Err(e) => {
-                    debug!(%url, error = %e, "cover fetch failed");
-                    Event::ImageFailed(key, px, wide)
-                }
+            let ready = |(image, dominant)| {
+                Event::ImageReady(Box::new(images::Loaded {
+                    url: Arc::clone(&key),
+                    px,
+                    wide,
+                    image,
+                    dominant,
+                }))
             };
-            Self::emit(&tx, &ctx, event);
+            let kept = covers.get(&url).await;
+            if let Some(kept) = kept.as_ref().filter(|kept| !kept.stale) {
+                match decode(&kept.bytes) {
+                    Ok(decoded) => {
+                        Self::emit(&tx, &ctx, ready(decoded));
+                        return;
+                    }
+                    Err(e) => {
+                        debug!(%url, error = %e, "a kept cover would not decode");
+                        covers.remove(&url).await;
+                    }
+                }
+            }
+            let fetched = match fetch_bytes(&http, &url).await {
+                Ok(bytes) => decode(&bytes).map(|decoded| (decoded, Some(bytes))),
+                // No connection, say: an old copy beats an empty square.
+                Err(e) => match kept.filter(|kept| kept.stale) {
+                    Some(kept) => decode(&kept.bytes).map(|decoded| (decoded, None)),
+                    None => Err(e),
+                },
+            };
+            match fetched {
+                Ok((decoded, bytes)) => {
+                    // On screen first, on disk after.
+                    Self::emit(&tx, &ctx, ready(decoded));
+                    if let Some(bytes) = bytes {
+                        covers.put(&url, &bytes).await;
+                    }
+                }
+                Err(e) => {
+                    debug!(%url, error = %e, "cover failed to load");
+                    Self::emit(&tx, &ctx, Event::ImageFailed(key, px, wide));
+                }
+            }
         });
     }
 
