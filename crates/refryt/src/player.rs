@@ -170,6 +170,11 @@ impl Player {
         self.mpv.clone()
     }
 
+    /// The existing libmpv handle, if initialised, without bringing it up.
+    pub fn current_handle(&self) -> Option<Arc<Mpv>> {
+        self.mpv.clone()
+    }
+
     /// The message from a failed one-time init, if any.
     pub fn init_error(&self) -> Option<&str> {
         self.init_error.as_deref()

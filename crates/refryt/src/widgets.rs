@@ -204,6 +204,43 @@ pub(crate) fn set_premium(ctx: &egui::Context, premium: bool) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("ytm-premium"), premium));
 }
 
+/// Tell song menus whether a sleep timer is running, so they offer "Turn off timer".
+pub(crate) fn set_sleep_timer_active(ctx: &egui::Context, active: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("ytm-sleep-active"), active));
+}
+
+fn sleep_timer_active(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::new("ytm-sleep-active")))
+        .unwrap_or(false)
+}
+
+/// The sleep timer menu's entries, shared by the song menu's submenu and the player bar's
+/// quiet running-timer button.
+pub(crate) fn sleep_menu_items(
+    ui: &mut Ui,
+    palette: &Palette,
+    active: bool,
+) -> Option<super::ui::RowAction> {
+    use super::ui::RowAction;
+    let mut picked = None;
+    for minutes in crate::sleep_timer::SLEEP_MINUTES {
+        let label = crate::sleep_timer::minutes_label(minutes);
+        if menu_item_plain(ui, palette, &label, None).clicked() {
+            picked = Some(RowAction::SleepMinutes(minutes));
+        }
+    }
+    if menu_item_plain(ui, palette, "End of song", None).clicked() {
+        picked = Some(RowAction::SleepEndOfSong);
+    }
+    if active {
+        menu_divider(ui, palette);
+        if menu_item_plain(ui, palette, "Turn off timer", None).clicked() {
+            picked = Some(RowAction::SleepOff);
+        }
+    }
+    picked
+}
+
 fn premium(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(egui::Id::new("ytm-premium")))
         .unwrap_or(false)
@@ -3166,6 +3203,18 @@ pub(crate) fn row_menu(
                 && menu_item(mui, palette, Icon::ListX, "Remove from queue", None).clicked()
             {
                 choice = Some(RowAction::RemoveFromQueue(i));
+                mui.close();
+            }
+            let sleep_active = sleep_timer_active(mui.ctx());
+            if let Some(sleep_action) = sub_menu(
+                mui,
+                palette,
+                Icon::Timer,
+                "Sleep timer",
+                mui.id().with(("ytm-sleep-menu", t.video_id.as_str())),
+                |sui| sleep_menu_items(sui, palette, sleep_active),
+            ) {
+                choice = Some(sleep_action);
                 mui.close();
             }
 

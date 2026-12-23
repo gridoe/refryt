@@ -1262,6 +1262,10 @@ impl Backend {
 
     /// Instant local work that still lives here because this is where the UI thread's
     /// `egui::Context` is kept.
+    pub fn ctx(&self) -> &egui::Context {
+        &self.ctx
+    }
+
     pub fn copy_text(&self, text: String) {
         self.ctx.copy_text(text);
     }
