@@ -93,9 +93,37 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
 
-    crate::ui::page_scroll(app, "search").show(ui, |ui| {
+    // Each tab keeps its own place.
+    let salt = format!("search:{}", app.search_scope.label());
+    crate::ui::page_scroll(app, &salt).show(ui, |ui| {
         results_list(app, ui);
+        if app.search_scope != SearchScope::All {
+            more_rows(app, ui);
+        }
     });
+}
+
+/// Under a tab's results: placeholders while the next ones come, or a way to ask again.
+fn more_rows(app: &mut App, ui: &mut egui::Ui) {
+    if app.scoped_more {
+        widgets::skeleton_rows(ui, &app.palette, 3);
+    } else if app.scoped_more_failed {
+        let mut again = false;
+        ui.vertical_centered(|ui| {
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new("Couldn't load more.")
+                    .font(crate::theme::regular(13.0))
+                    .color(app.palette.dim),
+            );
+            ui.add_space(8.0);
+            again = widgets::pill_button(ui, &app.palette, "Try again").clicked();
+            ui.add_space(10.0);
+        });
+        if again {
+            app.retry_more_search();
+        }
+    }
 }
 
 /// YouTube's empty answer, in its own words, with its "Did you mean" spelling under it.
@@ -250,6 +278,10 @@ fn results_list(app: &mut App, ui: &mut egui::Ui) {
             |i| crate::ui::entry_row_spec(&items[indices[i]], now, library, signed_in),
         )
     };
+
+    if !all && clicked.at_end {
+        app.load_more_search();
+    }
 
     // Forwarded before the click: a menu choice arrives with no row click, and the `None`
     // arm below returns early.

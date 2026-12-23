@@ -35,7 +35,7 @@ use serde_json::Value;
 
 use crate::model::{
     AlbumRef, Artist, ArtistActions, ArtistRef, Entry, HomeChip, LikeStatus, MoodPlaylists,
-    MoodRef, PlaylistRef, SearchResults, Shelf, Track, is_episodes_for_later,
+    MoodRef, PlaylistRef, SearchResults, SearchScope, Shelf, Track, is_episodes_for_later,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -912,10 +912,59 @@ pub fn parse_search(root: &Value) -> SearchResults {
     }
 }
 
+/// One page of a search narrowed to a single kind: the first reply or a continuation of it. Both
+/// carry their rows and the next page's token in one shelf.
+pub fn parse_search_page(root: &Value, scope: SearchScope) -> Page {
+    let shelf = find_key(root, "musicShelfContinuation")
+        .or_else(|| find_key(root, "musicShelfRenderer"))
+        .unwrap_or(root);
+    let mut items = Vec::new();
+    collect_scoped(shelf, &mut items);
+    items.retain(|e| scope.matches(e));
+    Page {
+        items,
+        next: continuation_token(shelf),
+    }
+}
+
+/// [`collect_rows`] for a filtered search, whose rows say two things the ranked list's don't
+/// need: what sort of release an album is, and a video's views.
+fn collect_scoped(v: &Value, out: &mut Vec<Entry>) {
+    match v {
+        Value::Object(map) => {
+            let Some(row) = map.get("musicResponsiveListItemRenderer") else {
+                return map.values().for_each(|v| collect_scoped(v, out));
+            };
+            let Some(mut entry) = parse_search_row(row) else {
+                return;
+            };
+            let segs = row_segments(row);
+            match &mut entry {
+                Entry::Album(album) => {
+                    album.kind = segs
+                        .first()
+                        .map(|s| s.text.clone())
+                        .filter(|t| matches!(t.as_str(), "Album" | "Single" | "EP"));
+                }
+                Entry::Video(video) if video.plays.is_none() => {
+                    video.plays = segs
+                        .iter()
+                        .find(|s| s.target.is_none() && s.text.ends_with(" views"))
+                        .map(|s| s.text.clone());
+                }
+                _ => {}
+            }
+            out.push(entry);
+        }
+        Value::Array(items) => items.iter().for_each(|i| collect_scoped(i, out)),
+        _ => {}
+    }
+}
+
 /// The identity search results are deduplicated by — video id for a song/video, browse id for
 /// everything else with a page of its own. Two `Entry`s with the same key are the same real
 /// thing, whichever renderer shape either one happened to be read from.
-fn entry_key(entry: &Entry) -> &str {
+pub fn entry_key(entry: &Entry) -> &str {
     match entry {
         Entry::Song(t) | Entry::Video(t) => &t.video_id,
         Entry::Artist(a) => &a.id,
@@ -4343,6 +4392,79 @@ mod tests {
 
     /// A continuation response carries no section list — its rows hang off the continuation node.
     /// Reading only the section list is why a second page would have parsed as empty.
+    #[test]
+    fn a_scoped_search_pages_on_its_own_shelf() {
+        let row = |id: &str, title: &str| {
+            json!({"musicResponsiveListItemRenderer": {
+                "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {
+                    "text": {"runs": [{"text": title}]}
+                }}],
+                "navigationEndpoint": {"browseEndpoint": {
+                    "browseId": id,
+                    "browseEndpointContextSupportedConfigs": {
+                        "browseEndpointContextMusicConfig": {"pageType": PAGE_ARTIST}
+                    }
+                }}
+            }})
+        };
+        let first = json!({"contents": {"tabbedSearchResultsRenderer": {"tabs": [{"tabRenderer": {
+            "content": {"sectionListRenderer": {
+                "header": {"continuations": [{"nextContinuationData": {"continuation": "CHIPS"}}]},
+                "contents": [{"musicShelfRenderer": {
+                    "contents": [row("UCa", "A"), row("UCb", "B")],
+                    "continuations": [{"nextContinuationData": {"continuation": "NEXT"}}]
+                }}]
+            }}
+        }}]}}});
+        let page = parse_search_page(&first, SearchScope::Artists);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(
+            page.next.as_deref(),
+            Some("NEXT"),
+            "the shelf's, not another"
+        );
+        assert!(
+            parse_search_page(&first, SearchScope::Albums)
+                .items
+                .is_empty()
+        );
+
+        let column = |runs: &[&str]| {
+            let runs: Vec<Value> = runs.iter().map(|t| json!({"text": t})).collect();
+            json!({"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": runs}}})
+        };
+        let single = json!({"musicShelfRenderer": {"contents": [
+            {"musicResponsiveListItemRenderer": {
+                "flexColumns": [
+                    column(&["Creep"]),
+                    column(&["Single", " • ", "Radiohead", " • ", "1992"]),
+                ],
+                "navigationEndpoint": {"browseEndpoint": {
+                    "browseId": "MPREb_x",
+                    "browseEndpointContextSupportedConfigs": {
+                        "browseEndpointContextMusicConfig": {"pageType": PAGE_ALBUM}
+                    }
+                }}
+            }}
+        ]}});
+        let page = parse_search_page(&single, SearchScope::Albums);
+        assert!(
+            matches!(&page.items[..], [Entry::Album(a)] if a.kind.as_deref() == Some("Single")),
+            "{:?}",
+            page.items
+        );
+
+        let last = json!({"continuationContents": {"musicShelfContinuation": {
+            "contents": [row("UCc", "C")]
+        }}});
+        let page = parse_search_page(&last, SearchScope::Artists);
+        assert_eq!(
+            page.items.iter().map(entry_key).collect::<Vec<_>>(),
+            ["UCc"]
+        );
+        assert_eq!(page.next, None);
+    }
+
     #[test]
     fn a_continuation_page_parses_its_items() {
         let page = serde_json::json!({"continuationContents": {"musicShelfContinuation": {

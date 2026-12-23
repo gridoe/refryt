@@ -896,6 +896,19 @@ fn for_each_kept_track(kept: &mut PageCache, mut f: impl FnMut(&mut Track)) {
     }
 }
 
+/// Add the entries `list` does not already hold, and say how many that was.
+fn append_new(list: &mut Vec<Entry>, more: Vec<Entry>) -> usize {
+    use crate::innertube::entry_key;
+    let mut seen: std::collections::HashSet<String> =
+        list.iter().map(|e| entry_key(e).to_owned()).collect();
+    let before = list.len();
+    list.extend(
+        more.into_iter()
+            .filter(|e| seen.insert(entry_key(e).to_owned())),
+    );
+    list.len() - before
+}
+
 /// What the command line asked for. Grouped so `App::new` takes one argument rather than eight.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -1713,6 +1726,11 @@ pub struct App {
     /// `status` holds a failed search's error chain rather than a message for the page.
     pub(crate) search_failed: bool,
     scoped_for: Option<(String, SearchScope)>,
+    /// The token for the results after those, `None` once they are all in.
+    pub(crate) scoped_next: Option<String>,
+    pub(crate) scoped_more: bool,
+    /// The last page asked for failed; nothing more is asked until Try again.
+    pub(crate) scoped_more_failed: bool,
     /// Cache for `ui::search`'s `All`-scope filtered index list: the `results_generation` it was
     /// computed for, and the indices themselves. Recomputed only when the generation moves on.
     pub(crate) search_all_indices: Option<(u64, Vec<usize>)>,
@@ -2425,6 +2443,9 @@ impl App {
             scoped_error: None,
             search_failed: false,
             scoped_for: None,
+            scoped_next: None,
+            scoped_more: false,
+            scoped_more_failed: false,
             search_all_indices: None,
             artist: None,
             artist_loading: false,
@@ -5781,7 +5802,28 @@ impl App {
         self.scoped_loading = true;
         self.scoped_error = None;
         self.scoped_results.clear();
+        self.scoped_next = None;
+        self.scoped_more = false;
+        self.scoped_more_failed = false;
+        self.scroll_to_top = true;
         self.backend.search_scoped(self.searched.clone(), scope);
+    }
+
+    /// Ask for the results after those shown, if there are any and none are on their way.
+    pub(crate) fn load_more_search(&mut self) {
+        if self.scoped_more || self.scoped_more_failed || self.scoped_loading {
+            return;
+        }
+        let Some(token) = self.scoped_next.clone() else {
+            return;
+        };
+        self.scoped_more = true;
+        self.backend.search_more(token, self.search_scope);
+    }
+
+    pub(crate) fn retry_more_search(&mut self) {
+        self.scoped_more_failed = false;
+        self.load_more_search();
     }
 
     /// Open the sign-in window: what every Sign in button outside Settings does. The prompts on
@@ -5888,14 +5930,35 @@ impl App {
                     query,
                     scope,
                     results,
+                    next,
                 } if self
                     .scoped_for
                     .as_ref()
                     .is_some_and(|(q, s)| q == &query && *s == scope) =>
                 {
                     self.scoped_loading = false;
-                    self.scoped_results = results;
+                    self.scoped_results.clear();
+                    append_new(&mut self.scoped_results, results);
+                    self.scoped_next = next;
                 }
+                // Only the page still waited for: the token names the list it continues.
+                Event::ScopedSearchMore { token, result }
+                    if self.scoped_more && self.scoped_next.as_deref() == Some(token.as_str()) =>
+                {
+                    self.scoped_more = false;
+                    match result {
+                        Ok(page) => {
+                            // A page with nothing new is the end, whatever token it carries.
+                            let added = append_new(&mut self.scoped_results, page.items);
+                            self.scoped_next = page.next.filter(|_| added > 0);
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "could not load more search results");
+                            self.scoped_more_failed = true;
+                        }
+                    }
+                }
+                Event::ScopedSearchMore { .. } => {}
                 Event::ScopedSearchFailed {
                     query,
                     scope,
