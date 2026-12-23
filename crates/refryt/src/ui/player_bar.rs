@@ -517,6 +517,30 @@ pub fn player_bar(app: &mut App, ui: &mut egui::Ui) {
             app.toggle_video();
         }
     }
+    // Quiet indicator when a sleep timer is running; hint shows the time left (or end of song)
+    // and clicking opens the timer choices so it can be changed or turned off in one click.
+    if !compact && app.sleep_timer.is_active() {
+        vui.add_space(8.0);
+        let tip = app.sleep_timer.hint(std::time::SystemTime::now());
+        let timer_btn = widgets::icon_button(&mut vui, &p, Icon::Timer, 16.0, true).hint(&tip);
+        let sleep_action = egui::Popup::new(
+            ui.id().with("ytm-player-sleep-menu"),
+            ui.ctx().clone(),
+            &timer_btn,
+            ui.layer_id(),
+        )
+        .kind(egui::PopupKind::Menu)
+        .frame(widgets::menu_frame(ui, &p))
+        .layout(egui::Layout::top_down_justified(egui::Align::Min))
+        .width(widgets::MENU_WIDTH)
+        .gap(4.0)
+        .open_memory(timer_btn.clicked().then_some(egui::SetOpenCommand::Toggle))
+        .show(|mui| widgets::sleep_menu_items(mui, &p, true))
+        .and_then(|r| r.inner);
+        if let Some(action) = sleep_action {
+            app.row_action(action);
+        }
+    }
 
     // The now-playing song's menu, last: painting is done, and the choices route through the
     // same handler every row's menu uses.

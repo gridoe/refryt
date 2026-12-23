@@ -501,6 +501,12 @@ pub(crate) enum RowAction {
     /// Drop a track from the queue by its position — only offered from the Queue panel, whose
     /// rows carry their own index.
     RemoveFromQueue(usize),
+    /// Arm the sleep timer for a number of minutes.
+    SleepMinutes(u64),
+    /// Stop playback at the end of the current song without advancing or repeating.
+    SleepEndOfSong,
+    /// Turn off the running sleep timer.
+    SleepOff,
     /// A page menu item picked before the page's songs had loaded (a sidebar playlist or a card
     /// right-clicked a moment ago): done once they land.
     PageWhenLoaded {

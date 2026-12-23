@@ -1982,6 +1982,8 @@ pub struct App {
     pub(crate) page_info: Option<String>,
     /// The song credits modal (`MPTC<videoId>`).
     pub(crate) credits_popup: Option<CreditsPopup>,
+    /// Wall-clock / end-of-song sleep timer.
+    pub(crate) sleep_timer: crate::sleep_timer::SleepTimer,
     /// The keyboard-shortcut cheatsheet is open. Opened by `?`/F1 and the account menu, closed by
     /// the modal itself.
     pub(crate) help_open: bool,
@@ -2488,6 +2490,7 @@ impl App {
             lyrics_active: None,
             page_info: None,
             credits_popup: None,
+            sleep_timer: crate::sleep_timer::SleepTimer::new(),
             help_open: false,
             whats_new_open,
             settings_tab: ui::settings::SettingsTab::default(),
@@ -2645,9 +2648,11 @@ impl App {
         if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
             self.fullscreen_key(ctx);
         }
-        // An open menu takes Esc for itself.
+        // An open menu takes Esc for itself, and so do the windows its choices open over the view.
         if self.fs.open
             && !egui::Popup::is_any_open(ctx)
+            && self.credits_popup.is_none()
+            && self.new_playlist.is_none()
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
         {
             // The queue is part of how the view was left, so Esc closes the view, queue and all.
@@ -3803,6 +3808,14 @@ impl App {
         self.now.paused = state.paused;
         // Restore the saved position once its track is loaded, and keep `playback.json` fresh.
         self.poll_playback(ctx, &state);
+        // Not while the next song is still being fetched: loading it unpauses mpv, so a pause made
+        // here would be undone a moment later. It is taken on the first pass after the load.
+        if !self.now.resolving && self.sleep_timer.take_expired(std::time::SystemTime::now()) {
+            if let Some(player) = self.player.as_ref() {
+                player.set_paused(true);
+            }
+            self.toast("Sleep timer paused playback");
+        }
         if self.playback_started {
             self.stall.observe(state.position);
         }
@@ -3816,7 +3829,12 @@ impl App {
             match self.stall.on_idle(Instant::now()) {
                 // Repeat One replays the track that just ended; anything else advances normally.
                 IdleEnd::Ended => {
-                    if self.repeat == RepeatMode::One {
+                    if self.sleep_timer.take_end_of_song() {
+                        if let Some(player) = self.player.as_ref() {
+                            player.set_paused(true);
+                        }
+                        self.toast("Sleep timer stopped at end of song");
+                    } else if self.repeat == RepeatMode::One {
                         if let Some(current) = self.q.current() {
                             self.play_index(current);
                         }
@@ -4073,6 +4091,7 @@ impl App {
         volume: f64,
         start_at: Option<f64>,
     ) -> u64 {
+        self.sleep_timer.set_mpv(Some(Arc::clone(&handle)));
         tracing::debug!(
             video_open = self.video_open,
             wide = track.wide,
@@ -7916,6 +7935,24 @@ impl App {
                 // the playing track anyway, and moves everything that indexes it.
                 self.q.remove(i);
             }
+            RowAction::SleepMinutes(minutes) => {
+                let mpv = self.player.as_ref().and_then(Player::current_handle);
+                let ctx = self.backend.ctx().clone();
+                self.sleep_timer
+                    .start_minutes(minutes, std::time::SystemTime::now(), mpv, ctx);
+                self.toast(&format!(
+                    "Sleep timer set for {}",
+                    crate::sleep_timer::minutes_label(minutes)
+                ));
+            }
+            RowAction::SleepEndOfSong => {
+                self.sleep_timer.set_end_of_song();
+                self.toast("Sleep timer set for end of song");
+            }
+            RowAction::SleepOff => {
+                self.sleep_timer.clear();
+                self.toast("Sleep timer off");
+            }
         }
     }
 
@@ -9258,6 +9295,7 @@ impl eframe::App for App {
         self.publish_loading(&ctx);
         crate::widgets::set_downloaded(&ctx, std::sync::Arc::clone(&self.downloaded_ids));
         crate::widgets::set_premium(&ctx, self.can_download());
+        crate::widgets::set_sleep_timer_active(&ctx, self.sleep_timer.is_active());
 
         self.leave_restored_fullscreen(&ctx);
         // A fullscreen window is as square as a maximised one: nothing of the shell's own edge

@@ -68,6 +68,7 @@ pub mod player;
 pub mod queue;
 pub mod search_history;
 pub mod settings;
+pub mod sleep_timer;
 pub mod song_cache;
 pub mod stats;
 /// Sway on Wayland: hiding the app's own window to the tray and back through the scratchpad.
