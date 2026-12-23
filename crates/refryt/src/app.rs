@@ -3065,6 +3065,9 @@ impl App {
             #[cfg(target_os = "linux")]
             let token = crate::tray::take_activation_token();
             match action {
+                crate::tray::TrayAction::PlayPause => self.toggle_playback(),
+                crate::tray::TrayAction::Next => self.skip(1),
+                crate::tray::TrayAction::Previous => self.skip(-1),
                 crate::tray::TrayAction::ToggleVisible => {
                     // Show when hidden, or when the OS has the window minimized underneath us
                     // (taskbar minimize, not the tray): flipping the flag blindly would hide
@@ -3110,6 +3113,18 @@ impl App {
             // animating — so without this, a tray click asking to show it again would sit
             // unnoticed until some unrelated event happened to schedule a repaint.
             ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        if let Some(tray) = self.tray.as_mut() {
+            let (title, artist) = match self.now.track.as_ref() {
+                Some(t) => (Some(t.title.as_str()), Some(t.artist_line())),
+                None => (None, None),
+            };
+            let playing = self.playback_started && !self.now.paused;
+            tray.update_playback(crate::tray::PlaybackState::from_track(
+                title,
+                artist.as_deref(),
+                playing,
+            ));
         }
     }
 
