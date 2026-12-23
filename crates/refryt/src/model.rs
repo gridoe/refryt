@@ -869,6 +869,43 @@ pub struct Album {
     pub shelves: Vec<Shelf>,
 }
 
+/// A YouTube Music playlist's visibility, matching InnerTube's `playlistPrivacy` values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaylistPrivacy {
+    Public,
+    Unlisted,
+    Private,
+}
+
+impl PlaylistPrivacy {
+    pub const ALL: [Self; 3] = [Self::Public, Self::Unlisted, Self::Private];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Public => "Public",
+            Self::Unlisted => "Unlisted",
+            Self::Private => "Private",
+        }
+    }
+
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Public => "PUBLIC",
+            Self::Unlisted => "UNLISTED",
+            Self::Private => "PRIVATE",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "PUBLIC" => Some(Self::Public),
+            "UNLISTED" => Some(Self::Unlisted),
+            "PRIVATE" => Some(Self::Private),
+            _ => None,
+        }
+    }
+}
+
 /// A full playlist: header plus playable tracks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Playlist {
@@ -888,6 +925,8 @@ pub struct Playlist {
     /// "Remove from playlist". Conservative by design: the typed fallback cannot tell, so it
     /// says false and the button stays hidden rather than risking a write.
     pub editable: bool,
+    /// Public, Unlisted or Private when the response carried it.
+    pub privacy: Option<PlaylistPrivacy>,
     /// The header's own library toggle, like [`Album::in_library`]. Playlist headers rarely
     /// carry a bookmark button (neither Liked Music nor an owned list did when checked), so
     /// this is usually `None` and the header save control stays hidden.

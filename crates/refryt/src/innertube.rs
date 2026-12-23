@@ -1542,6 +1542,8 @@ pub struct PlaylistPage {
     /// `musicEditablePlaylistDetailHeaderRenderer` around the responsive header; its presence
     /// is the ownership signal — no id lists, no label matching.
     pub editable: bool,
+    /// The playlist's visibility when the editable header or subtitle names it.
+    pub privacy: Option<crate::model::PlaylistPrivacy>,
     /// The header's own bookmark toggle, if it carried one. Scoped to the header subtree:
     /// the rows below carry their own bookmark menu items, and a document-wide scan would
     /// read a song's state as the page's.
@@ -1565,13 +1567,30 @@ fn playlist_description(header: &Value) -> Option<String> {
     non_empty(text(runs)).map(|d| d.trim().to_owned())
 }
 
+fn playlist_privacy(root: &Value, subtitle: &str) -> Option<crate::model::PlaylistPrivacy> {
+    if let Some(editable) = find_key(root, "musicEditablePlaylistDetailHeaderRenderer") {
+        let raw = editable
+            .pointer("/editHeader/musicPlaylistEditHeaderRenderer/privacy")
+            .or_else(|| find_key(editable, "privacy"))
+            .and_then(Value::as_str);
+        if let Some(privacy) = raw.and_then(crate::model::PlaylistPrivacy::parse) {
+            return Some(privacy);
+        }
+    }
+    subtitle
+        .split('•')
+        .find_map(crate::model::PlaylistPrivacy::parse)
+}
+
 pub fn parse_playlist(root: &Value) -> Option<PlaylistPage> {
     let header = find_key(root, "musicResponsiveHeaderRenderer")?;
     let title = non_empty(text(header.get("title")?))?;
+    let subtitle = header.get("subtitle").map(text).unwrap_or_default();
     let facepile = header.get("facepile");
     Some(PlaylistPage {
         title,
-        subtitle: header.get("subtitle").map(text).unwrap_or_default(),
+        privacy: playlist_privacy(root, &subtitle),
+        subtitle,
         second_subtitle: header.get("secondSubtitle").map(text).unwrap_or_default(),
         author: facepile
             .and_then(|f| f.pointer("/avatarStackViewModel/text/content"))
@@ -5497,5 +5516,45 @@ mod tests {
     fn an_empty_shell_parses_to_nothing() {
         let empty = serde_json::json!({"contents": {}});
         assert!(parse_playlist(&empty).is_none());
+    }
+
+    #[test]
+    fn playlist_privacy_reads_edit_header_then_subtitle() {
+        use crate::model::PlaylistPrivacy;
+
+        let editable = serde_json::json!({"contents": [
+            {"musicEditablePlaylistDetailHeaderRenderer": {
+                "editHeader": {"musicPlaylistEditHeaderRenderer": {
+                    "privacy": "UNLISTED"
+                }},
+                "header": {"musicResponsiveHeaderRenderer": {
+                    "title": {"runs": [{"text": "Mine"}]},
+                    "subtitle": {"runs": [{"text": "Playlist"}, {"text": " • "}, {"text": "Private"}, {"text": " • "}, {"text": "2026"}]}
+                }}
+            }}
+        ]});
+        assert_eq!(
+            parse_playlist(&editable).unwrap().privacy,
+            Some(PlaylistPrivacy::Unlisted)
+        );
+
+        let from_subtitle = serde_json::json!({"contents": [
+            {"musicResponsiveHeaderRenderer": {
+                "title": {"runs": [{"text": "Saved"}]},
+                "subtitle": {"runs": [{"text": "Playlist"}, {"text": " • "}, {"text": "Private"}, {"text": " • "}, {"text": "2025"}]}
+            }}
+        ]});
+        assert_eq!(
+            parse_playlist(&from_subtitle).unwrap().privacy,
+            Some(PlaylistPrivacy::Private)
+        );
+
+        let unknown = serde_json::json!({"contents": [
+            {"musicResponsiveHeaderRenderer": {
+                "title": {"runs": [{"text": "Saved"}]},
+                "subtitle": {"runs": [{"text": "Playlist"}, {"text": " • "}, {"text": "2025"}]}
+            }}
+        ]});
+        assert_eq!(parse_playlist(&unknown).unwrap().privacy, None);
     }
 }

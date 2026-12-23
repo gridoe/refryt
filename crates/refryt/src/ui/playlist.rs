@@ -599,9 +599,10 @@ fn edit_modal(app: &mut App, ui: &mut egui::Ui) {
             let (full, response) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
             ui.painter()
                 .rect_filled(full, 0.0, egui::Color32::from_black_alpha(150));
+            let card_h = if editor.is_local { 244.0 } else { 300.0 };
             let card = egui::Rect::from_center_size(
                 full.center() - egui::vec2(0.0, 12.0),
-                egui::vec2(360.0, 244.0),
+                egui::vec2(360.0, card_h),
             );
             // Only a click outside the card dismisses — a click in a blank gap between fields
             // inside the card used to fall through to this backdrop and discard the edit.
@@ -663,6 +664,24 @@ fn edit_modal(app: &mut App, ui: &mut egui::Ui) {
                     .desired_width(f32::INFINITY)
                     .font(crate::theme::regular(13.0)),
             );
+            if !editor.is_local {
+                body.add_space(8.0);
+                body.label(
+                    egui::RichText::new("Visibility")
+                        .font(crate::theme::regular(11.0))
+                        .color(p.dim),
+                );
+                body.add_space(2.0);
+                body.horizontal(|ui| {
+                    for mode in crate::model::PlaylistPrivacy::ALL {
+                        if widgets::chip(ui, &p, mode.label(), editor.privacy == Some(mode))
+                            .clicked()
+                        {
+                            editor.privacy = Some(mode);
+                        }
+                    }
+                });
+            }
             body.add_space(10.0);
             body.allocate_ui(egui::vec2(body.available_width(), 30.0), |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
