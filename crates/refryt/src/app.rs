@@ -551,7 +551,7 @@ pub(crate) struct CreditsPopup {
     pub state: CreditsState,
 }
 
-/// The playlist rename modal's live fields.
+/// The Edit playlist dialog's live fields.
 pub(crate) struct PlaylistEditor {
     pub id: String,
     pub title: String,
@@ -560,8 +560,11 @@ pub(crate) struct PlaylistEditor {
     pub privacy: Option<crate::model::PlaylistPrivacy>,
     /// The values before editing, so a refused save can be reverted and unchanged privacy is omitted.
     pub original_title: String,
+    pub original_description: String,
     pub original_privacy: Option<crate::model::PlaylistPrivacy>,
     pub is_local: bool,
+    /// The playlist's cover, shown beside the fields.
+    pub art: Option<Arc<str>>,
 }
 
 /// Where the app is looking right now. `Search` carries no payload: the editable query lives in
@@ -1925,12 +1928,12 @@ pub struct App {
     pub(crate) album_cache: std::collections::HashMap<String, crate::model::Album>,
     /// Which library section the Library page shows.
     pub(crate) rail_filter: RailFilter,
-    /// The name being typed into the rail's new-playlist field, while it is open.
-    pub(crate) new_playlist: Option<String>,
-    /// What that same field commits to once confirmed — a real YouTube playlist by default, or
+    /// What is typed into the New playlist dialog, while it is open.
+    pub(crate) new_playlist: Option<crate::model::NewPlaylist>,
+    /// What that dialog commits to once confirmed — a real YouTube playlist by default, or
     /// (when opened from the Library's Local tab's "Save as playlist") a local one seeded with
-    /// a specific folder's tracks. One shared modal (`ui::sidebar::new_playlist_popup`) rather
-    /// than a second one, since both are just "type a name, confirm."
+    /// a specific folder's tracks. One shared dialog (`ui::playlist_dialog`), which
+    /// asks a local one for its name only.
     pub(crate) new_playlist_kind: NewPlaylistKind,
     pub(crate) explore: Option<Arc<Vec<crate::model::Shelf>>>,
     pub(crate) explore_loading: bool,
@@ -2686,6 +2689,7 @@ impl App {
             && !egui::Popup::is_any_open(ctx)
             && self.credits_popup.is_none()
             && self.new_playlist.is_none()
+            && self.playlist_edit.is_none()
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
         {
             // The queue is part of how the view was left, so Esc closes the view, queue and all.
@@ -6307,13 +6311,13 @@ impl App {
                     self.load_sidebar_playlists();
                 }
                 Event::PlaylistCreateFailed {
-                    title,
+                    new,
                     video_ids,
                     error,
                 } => {
                     tracing::warn!(%error, "could not create the playlist");
                     if self.new_playlist.is_none() {
-                        self.new_playlist = Some(title);
+                        self.new_playlist = Some(new);
                         self.new_playlist_kind = NewPlaylistKind::YouTube { video_ids };
                     }
                     self.toast_error(&failure_text("Could not create that playlist", &error));
@@ -7943,7 +7947,7 @@ impl App {
                 self.toast(&format!("Saving {n} songs to {title}…"));
             }
             RowAction::SaveToNewPlaylist { local, video_ids } => {
-                self.new_playlist = Some(String::new());
+                self.new_playlist = Some(crate::model::NewPlaylist::named(""));
                 self.new_playlist_kind = if local {
                     NewPlaylistKind::Local {
                         track_paths: video_ids
@@ -7958,7 +7962,7 @@ impl App {
             RowAction::PageSaveAsNewPlaylist { title, video_ids } => {
                 // Same two-line handoff `save_as_playlist_row`'s button already does — this
                 // just reaches it from a folder card's right-click menu instead.
-                self.new_playlist = Some(title);
+                self.new_playlist = Some(crate::model::NewPlaylist::named(title));
                 self.new_playlist_kind = NewPlaylistKind::Local {
                     track_paths: video_ids
                         .into_iter()
@@ -8418,14 +8422,20 @@ impl App {
     }
 
     /// Make a new playlist on your account and show it in the rail.
-    pub(crate) fn create_playlist(&mut self, title: String, video_ids: Vec<String>) {
+    pub(crate) fn create_playlist(
+        &mut self,
+        mut new: crate::model::NewPlaylist,
+        video_ids: Vec<String>,
+    ) {
         if !self.signed_in() {
-            self.new_playlist = Some(title);
+            self.new_playlist = Some(new);
             self.new_playlist_kind = NewPlaylistKind::YouTube { video_ids };
             self.toast_error("Sign in to make playlists");
             return;
         }
-        self.backend.create_playlist(title, video_ids);
+        new.title = new.title.trim().to_owned();
+        new.description = new.description.trim().to_owned();
+        self.backend.create_playlist(new, video_ids);
     }
 
     /// A local playlist commits immediately — there is no server to wait on, so this doesn't
@@ -8444,7 +8454,7 @@ impl App {
         if let Err(e) = crate::local_playlists::save(&self.local_playlists) {
             tracing::warn!(error = %format!("{e:#}"), "could not save local playlists");
             self.local_playlists.pop();
-            self.new_playlist = Some(title);
+            self.new_playlist = Some(crate::model::NewPlaylist::named(title));
             self.new_playlist_kind = NewPlaylistKind::Local { track_paths };
             self.toast_error(&failure_text(
                 "Could not save that playlist",
@@ -8500,8 +8510,10 @@ impl App {
             description: pl.description.clone().unwrap_or_default(),
             privacy: pl.privacy,
             original_title: pl.title.clone(),
+            original_description: pl.description.clone().unwrap_or_default(),
             original_privacy: pl.privacy,
             is_local: pl.source == crate::model::PlaylistSource::Local,
+            art: pl.thumbnail.clone(),
         });
     }
 
@@ -8531,11 +8543,18 @@ impl App {
             .privacy
             .filter(|_| !editor.is_local)
             .filter(|p| Some(*p) != editor.original_privacy);
+        // Left out unless it was touched: a local playlist has none to keep, and there is no
+        // reason to send YouTube back what it sent.
+        let changed_description = (!editor.is_local
+            && editor.description != editor.original_description)
+            .then_some(editor.description);
         self.set_playlist_title(&editor.id, title.clone());
         if let Some(pl) = self.playlist.as_mut()
             && pl.id == editor.id
         {
-            pl.description = Some(editor.description.clone());
+            if let Some(description) = changed_description.as_ref() {
+                pl.description = Some(description.clone());
+            }
             if changed_privacy.is_some() {
                 pl.privacy = changed_privacy;
             }
@@ -8557,7 +8576,7 @@ impl App {
             editor.original_privacy,
         ));
         self.backend
-            .update_playlist(editor.id, title, editor.description, changed_privacy);
+            .update_playlist(editor.id, title, changed_description, changed_privacy);
     }
 
     /// Ask to delete a playlist: raises the confirm modal.
@@ -9140,6 +9159,7 @@ impl App {
 /// moves there and stays, no click) — how a screenshot
 /// run opens a right-click menu, which nothing outside the app can do on Wayland. A `button`
 /// of `scroll:<dy>` scrolls the wheel by that many points there instead (negative is down),
+/// `type:<text>` types that text into whatever has the focus,
 /// and `drag:<x2>:<y2>` presses at the point, moves to the second one and releases there,
 /// spread over a few frames the way a real drag is.
 #[cfg(debug_assertions)]
@@ -9150,6 +9170,7 @@ fn scripted_input(raw_input: &mut egui::RawInput) {
     enum Act {
         Click,
         Scroll(f32),
+        Type(&'static str),
         Press,
         Move,
         Release,
@@ -9192,6 +9213,12 @@ fn scripted_input(raw_input: &mut egui::RawInput) {
                 out.push((x, y, primary, Act::Move, at));
                 continue;
             }
+            if let Some(text) = kind.and_then(|k| k.strip_prefix("type:")) {
+                // Leaked: a handful of words in a debug run, and the step stays `Copy`.
+                let text: &'static str = Box::leak(text.to_owned().into_boxed_str());
+                out.push((x, y, primary, Act::Type(text), at));
+                continue;
+            }
             let button = match kind {
                 Some("secondary") => egui::PointerButton::Secondary,
                 _ => primary,
@@ -9230,6 +9257,7 @@ fn scripted_input(raw_input: &mut egui::RawInput) {
         }
         Act::Press => raw_input.events.push(press(true)),
         Act::Move => {}
+        Act::Type(text) => raw_input.events.push(egui::Event::Text(text.to_owned())),
         Act::Release => raw_input.events.push(press(false)),
     }
 }
@@ -9737,7 +9765,8 @@ impl eframe::App for App {
         }
 
         // The playlist management modals, over everything and on every route.
-        ui::sidebar::new_playlist_popup(self, ui);
+        ui::playlist_dialog::new_playlist(self, ui);
+        ui::playlist_dialog::edit_playlist(self, ui);
         ui::playlist::modals(self, ui);
         ui::help::modal(self, ui);
         ui::home_order::modal(self, ui);

@@ -884,6 +884,26 @@ pub enum PlaylistPrivacy {
     Private,
 }
 
+/// A playlist about to be made on the account: what its dialog asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewPlaylist {
+    pub title: String,
+    pub description: String,
+    pub privacy: PlaylistPrivacy,
+}
+
+impl NewPlaylist {
+    /// The dialog's fields with a name already in them. Private until said otherwise, as
+    /// YouTube's own new playlists are.
+    pub fn named(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            description: String::new(),
+            privacy: PlaylistPrivacy::Private,
+        }
+    }
+}
+
 impl PlaylistPrivacy {
     pub const ALL: [Self; 3] = [Self::Public, Self::Unlisted, Self::Private];
 
