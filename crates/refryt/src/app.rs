@@ -4047,14 +4047,12 @@ impl App {
         // Hand the OS widget the current transport. After the advance/autoplay above, so a track
         // that just changed is what the OS shows.
         self.publish_media();
-        // And the taskbar button's buttons and progress bar.
+        // And the taskbar thumbnail's buttons.
         #[cfg(target_os = "windows")]
         crate::taskbar::publish(crate::taskbar::Status::new(
             self.now.track.is_some(),
             self.playback_started,
             state.paused,
-            state.position,
-            state.duration,
         ));
         // Same snapshot, said to Discord.
         self.publish_presence();

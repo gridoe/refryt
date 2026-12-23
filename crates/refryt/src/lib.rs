@@ -80,7 +80,7 @@ pub mod stats;
 #[cfg(target_os = "linux")]
 pub mod sway;
 pub mod takeout;
-/// Windows: the taskbar's thumbnail buttons and progress bar. Its choices are built on every
+/// Windows: the taskbar's thumbnail buttons. Its choices are built on every
 /// platform under test.
 #[cfg(any(target_os = "windows", test))]
 pub mod taskbar;
