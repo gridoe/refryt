@@ -61,6 +61,7 @@ pub mod menu_bar;
 pub mod model;
 pub mod network;
 pub mod pacing;
+pub mod page_cache;
 pub mod persist;
 pub mod play_log;
 pub mod playback;
