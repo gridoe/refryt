@@ -135,7 +135,8 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
                 credit_air: 5.6,
                 credit_pt: 15.0,
                 play_size: Some(crate::ui::DETAIL_PLAY_PT),
-                shuffle: false,
+                shuffle: None,
+                sort: None,
                 playing,
                 // No like id, no button: the page gave no play button, and a control that
                 // cannot do anything should not be drawn.
@@ -202,7 +203,7 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
         if app.queue_matches(&tracks) {
             app.toggle_playback();
         } else {
-            app.start_from(tracks, 0);
+            app.play_collection(tracks);
         }
     }
     if out.save

@@ -4728,8 +4728,6 @@ fn choice_icon(label: &str) -> Option<Icon> {
         "Artist A–Z" | "Artist Z–A" => Some(Icon::MicVocal),
         "Album A–Z" | "Album Z–A" => Some(Icon::Disc3),
         "Shortest first" | "Longest first" => Some(Icon::Timer),
-        "List" => Some(Icon::List),
-        "Compact" => Some(Icon::AlignJustify),
         "Account" => Some(Icon::CircleUser),
         "Public" => Some(Icon::Globe),
         "Unlisted" => Some(Icon::Link),
@@ -4917,56 +4915,65 @@ pub fn icon_dropdown(
     text_options(ui, palette, id, &response, current, options, true)
 }
 
-/// [`icon_dropdown`] with a second group under its choices, for how the list is drawn:
-/// `views`, of which `view` is in force. Returns the choice and the view clicked this frame.
-#[allow(clippy::too_many_arguments)]
-pub fn view_dropdown(
-    ui: &mut Ui,
+/// A titled group in a [`grouped_menu`].
+pub struct MenuGroup<'a> {
+    pub title: &'a str,
+    /// Each row's icon and label, and whether it is the choice in force.
+    pub rows: Vec<(Icon, &'a str, bool)>,
+}
+
+/// The menu `response` opens on a click, its choices in titled groups. `widest` is the longest
+/// label its rows can have, so it keeps its width as they change. Returns the group and row
+/// clicked this frame.
+pub fn grouped_menu(
+    ui: &Ui,
     palette: &Palette,
     id: egui::Id,
-    icon: Icon,
-    current: &str,
-    options: &[&str],
-    views: &[&str],
-    view: usize,
-) -> (Option<usize>, Option<usize>) {
-    let response = icon_button(ui, palette, icon, 20.0, false);
-    let labels: Vec<&str> = options.iter().chain(views).copied().collect();
-    let has_icons = labels.iter().any(|l| choice_icon(l).is_some());
-    let width = compact_dropdown_width(ui, &labels, has_icons);
-    let row = |ui: &mut Ui, label: &str, chosen: bool| {
-        let glyph = choice_icon(label);
-        text_dropdown_row(ui, palette, label, glyph, has_icons, chosen, true).clicked()
-    };
-    let (mut choice, mut picked) = (None, None);
-    egui::Popup::from_response(&response)
+    response: &egui::Response,
+    groups: &[MenuGroup],
+    widest: &str,
+) -> Option<(usize, usize)> {
+    let width = compact_dropdown_width(ui, &[widest], true).max(168.0);
+    let mut picked = None;
+    egui::Popup::from_response(response)
         .id(id)
         .kind(egui::PopupKind::Menu)
         .frame(menu_frame(ui, palette))
         .layout(egui::Layout::top_down_justified(egui::Align::Min))
-        .align(egui::RectAlign::BOTTOM_END)
+        .align(egui::RectAlign::BOTTOM_START)
         .width(width)
         .gap(4.0)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .open_memory(response.clicked().then_some(egui::SetOpenCommand::Toggle))
         .show(|mui| {
-            for (i, label) in options.iter().enumerate() {
-                if row(mui, label, current == *label) {
-                    choice = Some(i);
-                    mui.close();
+            for (g, group) in groups.iter().enumerate() {
+                if g > 0 {
+                    menu_divider(mui, palette);
                 }
-            }
-            if !options.is_empty() {
-                menu_divider(mui, palette);
-            }
-            for (i, label) in views.iter().enumerate() {
-                if row(mui, label, i == view) {
-                    picked = Some(i);
-                    mui.close();
+                menu_heading(mui, palette, group.title);
+                for (i, (icon, label, chosen)) in group.rows.iter().enumerate() {
+                    if text_dropdown_row(mui, palette, label, Some(*icon), true, *chosen, true)
+                        .clicked()
+                    {
+                        picked = Some((g, i));
+                        mui.close();
+                    }
                 }
             }
         });
-    (choice, picked)
+    picked
+}
+
+/// The quiet title over a group of a menu's rows.
+fn menu_heading(ui: &mut Ui, palette: &Palette, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    ui.painter().text(
+        egui::pos2(rect.left() + MENU_COMPACT_INSET, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        theme::semibold(11.0),
+        palette.dim,
+    );
 }
 
 /// A dropdown in an outlined pill, for a dialog's foot: the current choice with its icon, and a

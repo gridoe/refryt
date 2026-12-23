@@ -29,6 +29,7 @@ pub mod scrollbar;
 pub mod search;
 pub mod settings;
 pub mod sidebar;
+pub(crate) mod sort_menu;
 pub mod splash;
 pub mod topbar;
 pub mod update;
@@ -2210,8 +2211,10 @@ pub(crate) struct PageHeader<'a> {
     pub credit_pt: f32,
     /// Play button diameter. `None` draws no Play — the artist page brings its own buttons.
     pub play_size: Option<f32>,
-    /// Whether a quiet shuffle button follows Play.
-    pub shuffle: bool,
+    /// A quiet shuffle button after Play, lit where shuffle is on. `None` draws none.
+    pub shuffle: Option<bool>,
+    /// The icon of the button that opens the page's sort menu, left of the •••.
+    pub sort: Option<crate::icons::Icon>,
     /// Whether the track currently loaded is one of this page's own and is actively playing
     /// (not paused) — paints the button as Pause rather than Play. Ignored when `play_size` is
     /// `None`.
@@ -2230,6 +2233,7 @@ pub(crate) struct HeaderOutcome {
     pub play: bool,
     pub shuffle: bool,
     pub save: bool,
+    pub sort: Option<egui::Response>,
     pub dots: Option<egui::Response>,
     pub link: Option<Route>,
     /// The art as it was actually drawn — shrunken from the request when the card is narrow.
@@ -2577,6 +2581,7 @@ pub(crate) fn page_header(
         play: false,
         shuffle: false,
         save: false,
+        sort: None,
         dots: None,
         link,
         art_bottom: art_rect.bottom(),
@@ -2605,22 +2610,22 @@ pub(crate) fn page_header(
     {
         outcome.play = true;
     }
-    if h.shuffle {
+    if let Some(on) = h.shuffle {
         use widgets::Hint as _;
         controls.add_space(SHUFFLE_GAP);
-        if widgets::icon_button(
+        outcome.shuffle = widgets::icon_button(
             &mut controls,
             palette,
             crate::icons::Icon::Shuffle,
             SHUFFLE_PT,
-            false,
+            on,
         )
-        .hint("Shuffle play")
-        .clicked()
-        {
-            outcome.shuffle = true;
+        .hint(tips::shuffle(on))
+        .clicked();
+        // The sort icon beside it needs no more than the row's own spacing.
+        if h.save_in_library.is_some() || h.sort.is_none() {
+            controls.add_space(SHUFFLE_GAP);
         }
-        controls.add_space(SHUFFLE_GAP);
     } else {
         controls.add_space(12.0);
     }
@@ -2637,6 +2642,9 @@ pub(crate) fn page_header(
         }
         controls.add_space(6.0);
     }
+    outcome.sort = h
+        .sort
+        .map(|icon| widgets::icon_button(&mut controls, palette, icon, SHUFFLE_PT, false));
     // The ••• is the page's own menu trigger and is only drawn where the page has one to hang
     // off it — a page with controls but no menu (the liked list) draws Play and stops.
     let dots = h.dots.then(|| {
@@ -2839,37 +2847,33 @@ pub(crate) fn skeleton_page_header(ui: &mut egui::Ui, palette: &theme::Palette, 
             egui::vec2(DETAIL_PLAY_PT, DETAIL_PLAY_PT),
         ),
     );
-    x += DETAIL_PLAY_PT + 12.0;
+    x += DETAIL_PLAY_PT;
+    // The `i`th of the icons after Play, where `page_header` puts it, dimmed until there are
+    // songs behind it.
+    let quiet_icon = |i: usize, icon: crate::icons::Icon| {
+        let (side, gap) = (SHUFFLE_PT + 14.0, ui.spacing().item_spacing.x);
+        let at = x + SHUFFLE_GAP + gap + side / 2.0 + i as f32 * (side + gap);
+        icon.image(palette.secondary.gamma_multiply(0.45), SHUFFLE_PT)
+            .paint_at(
+                ui,
+                egui::Rect::from_center_size(
+                    egui::pos2(at, mid),
+                    egui::vec2(SHUFFLE_PT, SHUFFLE_PT),
+                ),
+            );
+    };
     match h.controls {
         HeaderControls::PlayOnly => {}
         HeaderControls::PlayAndShuffle => {
             // Where `page_header` puts it, dimmed until there are songs behind it.
             if visible {
-                let side = SHUFFLE_PT + 14.0;
-                let at = egui::pos2(x - 12.0 + SHUFFLE_GAP + side / 2.0, mid);
-                crate::icons::Icon::Shuffle
-                    .image(palette.secondary.gamma_multiply(0.45), SHUFFLE_PT)
-                    .paint_at(
-                        ui,
-                        egui::Rect::from_center_size(at, egui::vec2(SHUFFLE_PT, SHUFFLE_PT)),
-                    );
+                quiet_icon(0, crate::icons::Icon::Shuffle);
             }
         }
         HeaderControls::ShuffleAndSort => {
-            // The page's two icons ride just past Play's row end, 34 pt boxes (20 pt glyphs),
-            // as `artist_liked` places them.
-            x -= 8.0;
             if visible {
-                for (i, icon) in [crate::icons::Icon::Shuffle, crate::icons::Icon::ArrowUpDown]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let centre = egui::pos2(x + 17.0 + i as f32 * (34.0 + 8.0), mid);
-                    icon.image(palette.dim, 20.0).paint_at(
-                        ui,
-                        egui::Rect::from_center_size(centre, egui::vec2(20.0, 20.0)),
-                    );
-                }
+                quiet_icon(0, crate::icons::Icon::Shuffle);
+                quiet_icon(1, crate::icons::Icon::ArrowUpDown);
             }
         }
     }

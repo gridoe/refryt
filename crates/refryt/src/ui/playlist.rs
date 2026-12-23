@@ -225,61 +225,47 @@ fn suggestions(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-/// The sort icon, painted right on the header's own Play/Save/••• baseline, just past the
-/// last of them, rather than as a separate labelled row above the track list. Client-side
-/// only — the playlist endpoints take no sort of their own, see [`PlaylistSort`]'s own doc
-/// comment. Under the orders, how the rows are drawn; a mix, with no order to choose, has
-/// only that.
-fn sort_control(app: &mut App, ui: &mut egui::Ui, anchor: egui::Pos2, sortable: bool) -> f32 {
-    let options: &[PlaylistSort] = if sortable { &PlaylistSort::ALL } else { &[] };
-    let rect = egui::Rect::from_min_size(anchor + egui::vec2(10.0, -15.0), egui::vec2(260.0, 30.0));
-    let mut cui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    let labels: Vec<&'static str> = options.iter().map(|s| s.label()).collect();
-    let compact = app.settings.playlist_compact;
-    let icon = if sortable {
-        crate::icons::Icon::ArrowUpDown
-    } else {
-        crate::icons::Icon::ListMusic
-    };
-    let (sort, view) = widgets::view_dropdown(
-        &mut cui,
+/// The menu of the header's sort button: the order, and how the rows are drawn. The playlist
+/// endpoints take no sort of their own, so sorting is this app's — see [`PlaylistSort`]. A mix,
+/// with no order to choose, has only the views (`sortable` off).
+fn sort_control(app: &mut App, ui: &egui::Ui, button: &egui::Response, sortable: bool) {
+    let (sort, compact) = crate::ui::sort_menu::show(
+        ui,
         &app.palette,
         ui.id().with("playlist-sort-dropdown"),
-        icon,
-        app.playlist_sort.label(),
-        &labels,
-        &["List", "Compact"],
-        usize::from(compact),
+        button,
+        sortable.then_some(app.playlist_sort),
+        Some(app.settings.playlist_compact),
     );
-    if let Some(i) = sort {
-        app.sort_playlist(options[i]);
+    if let Some(sort) = sort {
+        app.sort_playlist(sort);
     }
-    if let Some(i) = view {
+    if let Some(compact) = compact {
         let ctx = ui.ctx().clone();
-        app.update_settings(&ctx, |s| s.playlist_compact = i == 1);
+        app.update_settings(&ctx, |s| s.playlist_compact = compact);
     }
-    if app.playlist_sort_pending {
-        cui.add_space(6.0);
-        // A running count, not a static label: a long playlist is dozens of continuation
-        // requests chained one after another (each page's token comes from the last, so they
-        // can't run in parallel), and a label that never changes for the ten-plus seconds that
-        // takes reads as stuck even when it is working normally.
-        let loaded = app.playlist.as_ref().map(|pl| pl.tracks.items.len());
-        let text = match loaded {
-            Some(n) => format!("Loading the rest to sort… ({n} loaded)"),
-            None => "Loading the rest to sort…".to_owned(),
-        };
-        cui.label(
-            egui::RichText::new(text)
-                .font(crate::theme::regular(11.0))
-                .color(app.palette.dim),
-        );
+}
+
+/// While a sort waits for the rest of a long playlist, says so after the controls ending at
+/// `anchor`. Returns where the row then ends.
+fn sort_progress(app: &App, ui: &egui::Ui, anchor: egui::Pos2) -> f32 {
+    if !app.playlist_sort_pending {
+        return anchor.x;
     }
-    cui.min_rect().right()
+    // A running count, not a static label: a long playlist is dozens of continuation requests
+    // chained one after another (each page's token comes from the last, so they can't run in
+    // parallel), and a label that never changes for the ten-plus seconds that takes reads as
+    // stuck even when it is working normally.
+    let loaded = app.playlist.as_ref().map_or(0, |pl| pl.tracks.items.len());
+    ui.painter()
+        .text(
+            anchor + egui::vec2(10.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            format!("Loading the rest to sort… ({loaded} loaded)"),
+            crate::theme::regular(11.0),
+            app.palette.dim,
+        )
+        .right()
 }
 
 /// Where the search's right edge sits, in from the card's: under the clock over the durations.
@@ -287,6 +273,8 @@ const SEARCH_INSET: f32 = 11.0;
 
 fn header(app: &mut App, ui: &mut egui::Ui) {
     let signed_in = app.signed_in();
+    let shuffled = app.q.is_shuffled();
+    let compact = app.settings.playlist_compact;
     // The card's own reading too: a mix fetched again comes back as another list, which the
     // song playing may not be in, though its card says it is playing.
     let playing = app.playlist.as_ref().is_some_and(|pl| {
@@ -377,7 +365,13 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
                 credit_air: 4.0,
                 credit_pt: 13.0,
                 play_size: Some(crate::ui::DETAIL_PLAY_PT),
-                shuffle: true,
+                shuffle: Some(shuffled),
+                // A mix has no order to choose, only how it is drawn.
+                sort: Some(match (pl.is_expanding(), compact) {
+                    (false, _) => crate::icons::Icon::ArrowUpDown,
+                    (true, false) => crate::icons::Icon::List,
+                    (true, true) => crate::icons::Icon::AlignJustify,
+                }),
                 playing,
                 save_in_library: signed_in
                     .then(|| write.is_some().then_some(in_library))
@@ -470,22 +464,17 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
         if loaded || app.queue_matches(&tracks) {
             app.toggle_playback();
         } else {
-            app.start_from(tracks, 0);
+            app.play_collection(tracks);
         }
     }
     if out.shuffle {
-        // The same path as the menu's "Shuffle play".
-        let tracks = app
-            .playlist
-            .as_ref()
-            .map(|pl| pl.tracks.items.clone())
-            .unwrap_or_default();
-        app.row_action(crate::ui::RowAction::PageShuffle(tracks));
+        app.toggle_shuffle();
+    }
+    if let Some(button) = &out.sort {
+        sort_control(app, ui, button, !is_expanding);
     }
     if let Some(anchor) = out.controls_end {
-        // A mix/radio playlist has no fixed track list to sort — see `Playlist::is_expanding`'s
-        // own doc comment — so its control offers the views alone.
-        let used = sort_control(app, ui, anchor, !is_expanding);
+        let used = sort_progress(app, ui, anchor);
         let right = ui.max_rect().right() - SEARCH_INSET;
         app.playlist_search
             .show(ui, &app.palette, right, anchor.y, right - used - 12.0);
