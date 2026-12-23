@@ -1054,7 +1054,12 @@ pub struct Paged<T> {
     pub next: Option<String>,
     /// A page is in flight, so the view must not ask for another.
     pub loading: bool,
+    /// When the last request for a page failed: see [`Paged::fail`].
+    failed_at: Option<std::time::Instant>,
 }
+
+/// How long a list that could not fetch its next page waits before asking again.
+const MORE_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl<T> Default for Paged<T> {
     fn default() -> Self {
@@ -1062,6 +1067,7 @@ impl<T> Default for Paged<T> {
             items: Vec::new(),
             next: None,
             loading: false,
+            failed_at: None,
         }
     }
 }
@@ -1082,18 +1088,31 @@ impl<T> Paged<T> {
             items,
             next,
             loading: false,
+            failed_at: None,
         }
     }
 
     /// Whether asking for more would do anything.
     pub fn can_load_more(&self) -> bool {
-        self.next.is_some() && !self.loading
+        self.next.is_some()
+            && !self.loading
+            && self
+                .failed_at
+                .is_none_or(|at| at.elapsed() >= MORE_RETRY_AFTER)
+    }
+
+    /// The page asked for could not be had. A view standing at the end of its list asks on every
+    /// frame, so without a wait here a dropped connection had it asking dozens of times a second.
+    pub fn fail(&mut self) {
+        self.loading = false;
+        self.failed_at = Some(std::time::Instant::now());
     }
 
     pub fn extend(&mut self, items: Vec<T>, next: Option<String>) {
         self.items.extend(items);
         self.next = next;
         self.loading = false;
+        self.failed_at = None;
     }
 }
 
@@ -1276,6 +1295,19 @@ mod tests {
     /// The named sections are found by their English titles, whatever the case or spacing; the
     /// "Similar to" line marks the artist shelves; any other headline over a title makes a themed
     /// shelf; a bare unknown title is "everything else".
+    #[test]
+    fn a_list_whose_next_page_failed_does_not_ask_again_at_once() {
+        let mut list = Paged::new(vec![1], Some("next".to_owned()));
+        list.loading = true;
+        list.fail();
+        assert!(!list.can_load_more());
+        list.failed_at = std::time::Instant::now().checked_sub(MORE_RETRY_AFTER);
+        assert!(list.can_load_more());
+        list.fail();
+        list.extend(vec![2], Some("after".to_owned()));
+        assert!(list.can_load_more());
+    }
+
     #[test]
     fn a_shelf_belongs_to_the_section_its_title_names() {
         use HomeSection::*;
