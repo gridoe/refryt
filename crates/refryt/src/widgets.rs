@@ -956,6 +956,8 @@ pub struct TrackRow<'a> {
     /// A playlist this song can be added to with one press: a round + at the row's end, left of
     /// the duration. The Suggestions below your own playlist, as YouTube Music draws them.
     pub add_to: Option<&'a str>,
+    /// The playlist grid this row is set in: its album column. `None` in every other list.
+    pub(crate) cells: Option<crate::ui::song_table::Cells<'a>>,
 }
 
 /// Paint a subtitle left to right, each linked piece getting its own hit area, and report the
@@ -2629,7 +2631,12 @@ fn skeleton_card(ui: &mut Ui, palette: &Palette, width: f32, shape: ArtShape) {
 /// drawn: a ratable, signed-in row. A row with no rating (the queue) or no session has no thumbs
 /// to put there, so it keeps its duration at any width — see `track_row`'s own comment.
 fn corner_shares_duration(width: f32, show_rating: bool, has_menu: bool, signed_in: bool) -> bool {
-    width < 520.0 && show_rating && has_menu && signed_in
+    shares_corner(width) && show_rating && has_menu && signed_in
+}
+
+/// Whether a row `width` wide has no room for the thumbs beside the duration.
+pub(crate) fn shares_corner(width: f32) -> bool {
+    width < 520.0
 }
 
 /// The type label a mixed list's row carries ("Artist", "Playlist"): quiet, but readable.
@@ -2639,7 +2646,7 @@ fn badge_font() -> egui::FontId {
 
 /// A row this narrow (the open queue on a small window) shrinks its number column and cover so
 /// the title keeps some room.
-fn narrow_row(width: f32) -> bool {
+pub(crate) fn narrow_row(width: f32) -> bool {
     width < 340.0
 }
 
@@ -2692,6 +2699,7 @@ pub fn track_row<'a>(ui: &mut Ui, palette: &Palette, row: TrackRow<'a>) -> RowCl
         show_rating,
         quiet_like,
         add_to,
+        cells,
     } = row;
     let mut link = None;
     // `click_and_drag`, not `click`: a row inside the open playlist's own editable track list
@@ -2967,7 +2975,12 @@ pub fn track_row<'a>(ui: &mut Ui, palette: &Palette, row: TrackRow<'a>) -> RowCl
             );
             title_x += 19.0;
         }
-        let text_w = (rect.right() - right_pad - duration_w - thumb_w - title_x).max(0.0);
+        // In a grid with an album column the title and credits stop short of it.
+        let album_column = cells.and_then(|c| c.columns.album.map(|span| (c, span)));
+        let column_end =
+            album_column.map_or(rect.right(), |(c, _)| rect.left() + c.columns.title_end);
+        let text_right = (rect.right() - right_pad - duration_w - thumb_w).min(column_end);
+        let text_w = (text_right - title_x).max(0.0);
 
         let title_color = if active {
             palette.accent_text()
@@ -3003,8 +3016,7 @@ pub fn track_row<'a>(ui: &mut Ui, palette: &Palette, row: TrackRow<'a>) -> RowCl
         // Subtitle pieces, laid out left to right so each linked piece gets its own hit area.
         // The play-count tail rides the same line and scrolls with it. The pair's ±9.5 split
         // (was ±9 at the old 13pt title) keeps the same gap between the two lines.
-        let sub_right = rect.right() - right_pad - duration_w - thumb_w;
-        let sub_w = (sub_right - text_x).max(0.0);
+        let sub_w = (text_right - text_x).max(0.0);
         if let Some(target) = paint_subtitle_marquee(
             ui,
             palette,
@@ -3017,6 +3029,22 @@ pub fn track_row<'a>(ui: &mut Ui, palette: &Palette, row: TrackRow<'a>) -> RowCl
             theme::regular(12.0),
             palette.secondary,
         ) {
+            link = Some(target);
+        }
+        if let Some((c, (x, end))) = album_column
+            && let Some(target) = paint_subtitle_marquee(
+                ui,
+                palette,
+                egui::pos2(rect.left() + x, rect.center().y),
+                end - x,
+                &c.album,
+                None,
+                ("ytm-row-album", id_salt),
+                over,
+                theme::regular(12.0),
+                palette.secondary,
+            )
+        {
             link = Some(target);
         }
 
@@ -6786,6 +6814,7 @@ mod tests {
                         show_rating: false,
                         quiet_like: false,
                         add_to: None,
+                        cells: None,
                     },
                 );
                 fired = hit.activate;
@@ -7016,6 +7045,7 @@ mod tests {
                         show_rating: false,
                         quiet_like: false,
                         add_to: None,
+                        cells: None,
                     },
                 );
                 fired = hit.activate;
@@ -7151,6 +7181,7 @@ mod tests {
                         show_rating: false,
                         quiet_like: false,
                         add_to: None,
+                        cells: None,
                     },
                 );
                 at = hit.response.rect.center();

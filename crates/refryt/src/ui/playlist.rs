@@ -6,7 +6,8 @@
 
 use crate::app::{App, PlaylistSort, Route};
 use crate::model::Playlist;
-use crate::ui::{ListClick, PAGE_ART_SIZE, failed, track_rows_quiet};
+use crate::ui::song_table::{self, Cells};
+use crate::ui::{ListClick, PAGE_ART_SIZE, failed};
 use crate::widgets;
 use crate::widgets::Hint;
 
@@ -25,7 +26,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
             },
         );
         ui.add_space(10.0);
-        widgets::skeleton_track_rows(ui, &app.palette, 8, false);
+        song_table::skeleton(ui, &app.palette, 8);
         return;
     }
     if let Some(err) = app.playlist_error.clone() {
@@ -197,6 +198,7 @@ fn suggestions(app: &mut App, ui: &mut egui::Ui) {
                     quiet_like: false,
                     like: t.like,
                     add_to,
+                    cells: None,
                 }
             },
         )
@@ -521,6 +523,19 @@ fn meta_text(count: Option<&str>, loaded: usize, duration: Option<&str>) -> Stri
 
 fn track_list(app: &mut App, ui: &mut egui::Ui) {
     let signed_in = app.signed_in();
+    let Some(pl) = app.playlist.as_ref() else {
+        return;
+    };
+    // A mix has no fixed list to sort, so its labels are only text.
+    let sortable = (!pl.is_expanding()).then_some(app.playlist_sort);
+    if !pl.tracks.is_empty() {
+        let clock = !(signed_in && widgets::shares_corner(ui.available_width()));
+        if let Some(sort) = song_table::header(ui, &app.palette, sortable, clock) {
+            app.sort_playlist(sort);
+        }
+    }
+    let columns = song_table::columns(ui.available_width());
+    let movable = app.playlist_sort == PlaylistSort::Default;
     let clicked = {
         let App {
             palette,
@@ -543,23 +558,37 @@ fn track_list(app: &mut App, ui: &mut egui::Ui) {
         let liked_music = playlist
             .as_ref()
             .is_some_and(|p| crate::model::is_liked_auto(&p.id));
-        track_rows_quiet(
+        let playlists = &library.playlists.items;
+        crate::ui::spec_rows(
             ui,
             palette,
             images,
             backend,
             stats,
             liked,
-            now,
-            tracks,
-            true,
-            playlist_id,
-            &library.playlists.items,
-            signed_in,
-            false,
-            // Each track is from its own album, so the per-row cover stays.
-            false,
-            liked_music,
+            tracks.len(),
+            |i| {
+                let t = &tracks[i];
+                // Each track is from its own album, so the per-row cover stays.
+                let mut spec = crate::ui::track_spec(
+                    t,
+                    Some(i + 1),
+                    now,
+                    playlist_id,
+                    playlists,
+                    signed_in,
+                    // Where the album has a column it leaves the credits.
+                    columns.album.is_some(),
+                    false,
+                    liked_music,
+                );
+                spec.cells = Some(Cells {
+                    columns,
+                    album: song_table::album_cell(t),
+                    movable,
+                });
+                spec
+            },
         )
     };
     // A long playlist arrives 100 tracks at a time; ask for the next when the viewport gets there.

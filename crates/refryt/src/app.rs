@@ -716,7 +716,7 @@ impl LibrarySort {
 
 /// Track ordering for a playlist page — unlike [`LibrarySort`], never a server param: YouTube's
 /// playlist endpoints (`Api::playlist`/`playlist_more`) take no sort at all, so every one of
-/// these is a client-side re-sort of the tracks already loaded. Title and duration only — an
+/// these is a client-side re-sort of the tracks already loaded. Title, album and duration — an
 /// "artist" order would need to pick one artist off a possibly-multi-artist credit, and "date
 /// added" isn't offered because `Track` carries no such timestamp. `Reverse` is the honest
 /// stand-in for that: YouTube serves an ordinary playlist oldest-added-first, so flipping the
@@ -731,16 +731,20 @@ pub enum PlaylistSort {
     Reverse,
     TitleAsc,
     TitleDesc,
+    AlbumAsc,
+    AlbumDesc,
     DurationAsc,
     DurationDesc,
 }
 
 impl PlaylistSort {
-    pub(crate) const ALL: [PlaylistSort; 6] = [
+    pub(crate) const ALL: [PlaylistSort; 8] = [
         PlaylistSort::Default,
         PlaylistSort::Reverse,
         PlaylistSort::TitleAsc,
         PlaylistSort::TitleDesc,
+        PlaylistSort::AlbumAsc,
+        PlaylistSort::AlbumDesc,
         PlaylistSort::DurationAsc,
         PlaylistSort::DurationDesc,
     ];
@@ -751,6 +755,8 @@ impl PlaylistSort {
             PlaylistSort::Reverse => "Reverse order",
             PlaylistSort::TitleAsc => "Title A–Z",
             PlaylistSort::TitleDesc => "Title Z–A",
+            PlaylistSort::AlbumAsc => "Album A–Z",
+            PlaylistSort::AlbumDesc => "Album Z–A",
             PlaylistSort::DurationAsc => "Shortest first",
             PlaylistSort::DurationDesc => "Longest first",
         }
@@ -775,6 +781,14 @@ impl PlaylistSort {
             PlaylistSort::TitleDesc => {
                 tracks.sort_by_key(|t| std::cmp::Reverse(t.title.to_lowercase()))
             }
+            // Songs on no album (most videos) go last either way round.
+            PlaylistSort::AlbumAsc => tracks.sort_by_cached_key(|t| {
+                (t.album.is_none(), t.album.as_deref().map(str::to_lowercase))
+            }),
+            PlaylistSort::AlbumDesc => tracks.sort_by_cached_key(|t| {
+                let album = t.album.as_deref().map(str::to_lowercase);
+                (album.is_none(), std::cmp::Reverse(album))
+            }),
             PlaylistSort::DurationAsc => tracks.sort_by_key(|t| t.duration.unwrap_or(0)),
             PlaylistSort::DurationDesc => {
                 tracks.sort_by_key(|t| std::cmp::Reverse(t.duration.unwrap_or(0)))
@@ -4862,6 +4876,11 @@ impl App {
         // but an unbounded radio river has no "the rest" to load, so this must never chase one
         // even if reached some other way.
         if playlist.is_expanding() {
+            self.playlist_sort_pending = false;
+            return;
+        }
+        // Asking for the list's own order when it never left it needs no pages loaded.
+        if sort == PlaylistSort::Default && self.playlist_original_order.is_none() {
             self.playlist_sort_pending = false;
             return;
         }
@@ -8975,6 +8994,8 @@ impl App {
         else {
             return;
         };
+        // The order just changed is the list's own now; a later sort takes it afresh.
+        self.playlist_original_order = None;
         if is_local {
             // No `set_video_id`/`before_set_video_id` to send anywhere — a local playlist's
             // order is just this `Vec`'s order, so the reorder `reorder_tracks` already did to
@@ -10449,6 +10470,20 @@ mod tests {
             set_video_id: Some(id.into()),
             ..track(id)
         }
+    }
+
+    #[test]
+    fn songs_without_an_album_go_last_either_way() {
+        let on = |id: &str, album: Option<&str>| Track {
+            album: album.map(str::to_owned),
+            ..track(id)
+        };
+        let mut tracks = vec![on("a", None), on("b", Some("beta")), on("c", Some("Alpha"))];
+        let ids = |t: &[Track]| t.iter().map(|t| t.video_id.clone()).collect::<Vec<_>>();
+        PlaylistSort::AlbumAsc.apply(&mut tracks);
+        assert_eq!(ids(&tracks), ["c", "b", "a"]);
+        PlaylistSort::AlbumDesc.apply(&mut tracks);
+        assert_eq!(ids(&tracks), ["b", "c", "a"]);
     }
 
     #[test]
