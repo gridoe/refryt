@@ -271,13 +271,15 @@ fn sign_in_note(app: &mut App, ui: &mut egui::Ui) {
         "You're browsing signed out. Signing in, or importing the session from a browser \
          you're signed in to, adds your own feed: Listen again, Mixed for you and Quick picks."
     };
-    ui.horizontal(|ui| {
-        ui.label(
+    // Wrapped: on one line it is wider than a small window, and stretched the whole page past it.
+    ui.add(
+        egui::Label::new(
             egui::RichText::new(note)
                 .font(theme::regular(12.0))
                 .color(app.palette.dim),
-        );
-    });
+        )
+        .wrap(),
+    );
     ui.add_space(6.0);
     let p = app.palette;
     let mut sign_in = false;
