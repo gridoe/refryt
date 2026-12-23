@@ -492,23 +492,42 @@ fn backdrop_pixel(pixel: [u8; 4], gain: f32) -> [u8; 4] {
 /// that same scaled copy rather than resampling the source a second time.
 pub fn decode(bytes: &[u8], px: u32) -> anyhow::Result<(ColorImage, [u8; 3])> {
     let decoded = image::load_from_memory(bytes)?;
-    let scaled = decoded.resize(px, px, image::imageops::FilterType::Lanczos3);
+    // YouTube usually serves the size asked for, and resizing to the same size is a copy.
+    let scaled = if decoded.width().max(decoded.height()) == px {
+        decoded
+    } else {
+        decoded.resize(px, px, image::imageops::FilterType::Lanczos3)
+    };
+    let size = [scaled.width() as usize, scaled.height() as usize];
+    // A JPEG, which nearly every cover is, goes straight from its RGB to the upload buffer.
+    Ok(match scaled {
+        image::DynamicImage::ImageRgb8(rgb) => (
+            ColorImage::from_rgb(size, rgb.as_raw()),
+            sampled_dominant(rgb.as_raw(), size, 3),
+        ),
+        other => {
+            let rgba = other.into_rgba8();
+            (
+                ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
+                sampled_dominant(rgba.as_raw(), size, 4),
+            )
+        }
+    })
+}
 
-    // One RGBA copy, not two: the dominant colour is read straight from the buffer we upload,
-    // dropping the alpha byte inline, instead of also materialising a whole `RgbImage`.
-    let rgba = scaled.to_rgba8();
-    let dominant = dominant_from_pixels(
-        rgba.as_raw()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&[r, g, b, _]| [r, g, b]),
-    );
-    let image = ColorImage::from_rgba_unmultiplied(
-        [rgba.width() as usize, rgba.height() as usize],
-        rgba.as_raw(),
-    );
-    Ok((image, dominant))
+/// About how many pixels along the longer side the dominant colour is read from: it comes out
+/// the same to the eye as from all of them, and reading all took a third of the decode.
+const DOMINANT_SIDE: usize = 64;
+
+/// The dominant colour from an even grid of `raw`'s pixels, `channels` bytes each.
+fn sampled_dominant(raw: &[u8], [w, h]: [usize; 2], channels: usize) -> [u8; 3] {
+    let step = (w.max(h) / DOMINANT_SIDE).max(1);
+    dominant_from_pixels((0..h).step_by(step).flat_map(|y| {
+        (0..w).step_by(step).map(move |x| {
+            let at = (y * w + x) * channels;
+            [raw[at], raw[at + 1], raw[at + 2]]
+        })
+    }))
 }
 
 /// Pick a representative colour from RGB bytes.
@@ -672,6 +691,30 @@ mod tests {
             .expect("encodes");
         let (image, _) = decode(&bytes, 256).expect("decodes");
         assert_eq!(image.size, [256, 144]);
+    }
+
+    /// The RGB and RGBA paths sample the same grid, on an image larger than it.
+    #[test]
+    fn a_large_cover_still_reports_its_colour() {
+        use std::io::Cursor;
+        for image in [
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(544, 400, |x, _| {
+                image::Rgb(if x < 180 { [4, 4, 4] } else { [200, 30, 40] })
+            })),
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                544,
+                400,
+                image::Rgba([200, 30, 40, 255]),
+            )),
+        ] {
+            let mut bytes = Vec::new();
+            image
+                .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+                .expect("encodes");
+            let (decoded, dominant) = decode(&bytes, 544).expect("decodes");
+            assert_eq!(decoded.size, [544, 400]);
+            assert_eq!(dominant, [200, 30, 40]);
+        }
     }
 
     #[test]
