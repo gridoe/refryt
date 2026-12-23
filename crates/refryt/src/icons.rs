@@ -26,6 +26,7 @@ icons! {
     ChevronRight => "chevron-right",
     Check => "check",
     Copy => "copy",
+    Credits => "credits",
     Compass => "compass",
     CircleHelp => "circle-help",
     CircleUser => "circle-user",

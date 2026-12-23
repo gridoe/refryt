@@ -3331,6 +3331,15 @@ pub(crate) fn row_menu(
                 choice = Some(RowAction::GoToArtist(id.to_owned()));
                 mui.close();
             }
+            if t.local_path.is_none()
+                && menu_item(mui, palette, Icon::Credits, "View credits", None).clicked()
+            {
+                choice = Some(RowAction::ViewCredits {
+                    video_id: t.video_id.clone(),
+                    title: t.title.clone(),
+                });
+                mui.close();
+            }
             if let Some(copied) = sub_menu(
                 mui,
                 palette,

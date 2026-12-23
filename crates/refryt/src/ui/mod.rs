@@ -428,6 +428,11 @@ pub(crate) enum RowAction {
     AddToQueue(Track),
     GoToAlbum(String),
     GoToArtist(String),
+    /// Open the song credits popup (`MPTC<videoId>`).
+    ViewCredits {
+        video_id: String,
+        title: String,
+    },
     /// Copy a song's link.
     CopyLink(String),
     /// Copy plain text from a song menu, with the toast's noun (`"Title"`, `"Artist"`, …).
@@ -2887,6 +2892,147 @@ pub(crate) fn info_popup(app: &mut crate::app::App, ui: &mut egui::Ui) {
         });
     if dismissed || close || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
         app.page_info = None;
+    }
+}
+
+/// Song credits in the same centered modal style as [`info_popup`]: loading state, plain
+/// message when none are available, or YouTube's sections as sent.
+pub(crate) fn credits_popup(app: &mut crate::app::App, ui: &mut egui::Ui) {
+    use crate::app::CreditsState;
+    let Some((title, state)) = app
+        .credits_popup
+        .as_ref()
+        .map(|c| (c.title.clone(), c.state.clone()))
+    else {
+        return;
+    };
+    let Some(screen) = ui.ctx().input(|i| i.raw.screen_rect) else {
+        return;
+    };
+    let palette = app.palette;
+    let width = 420.0_f32.min(screen.width() - 40.0);
+    let est_rows = match &state {
+        CreditsState::Loading | CreditsState::Failed(_) => 2.0,
+        CreditsState::Loaded(sections) if sections.is_empty() => 2.0,
+        CreditsState::Loaded(sections) => sections
+            .iter()
+            .map(|s| 1.4 + s.lines.len() as f32)
+            .sum::<f32>(),
+    };
+    let height = (130.0 + est_rows * 20.0).clamp(170.0, (screen.height() - 80.0).min(520.0));
+
+    let mut dismissed = false;
+    let mut close = false;
+    egui::Area::new(egui::Id::new("ytm-credits-modal"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .interactable(true)
+        .show(ui.ctx(), |ui| {
+            let (full, response) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(full, 0.0, egui::Color32::from_black_alpha(150));
+            let card = egui::Rect::from_center_size(
+                full.center() - egui::vec2(0.0, 12.0),
+                egui::vec2(width, height),
+            );
+            if response.clicked()
+                && response
+                    .interact_pointer_pos()
+                    .is_some_and(|pos| !card.contains(pos))
+            {
+                dismissed = true;
+            }
+            let painter = ui.painter();
+            for (grow, alpha) in [(14.0, 24), (7.0, 40), (2.0, 60)] {
+                painter.rect_filled(
+                    card.expand(grow),
+                    egui::CornerRadius::same(theme::radii().popup + grow as u8),
+                    egui::Color32::from_black_alpha(alpha),
+                );
+            }
+            painter.rect_filled(
+                card,
+                egui::CornerRadius::same(theme::radii().popup),
+                palette.overlay,
+            );
+
+            let mut body = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(card.shrink(16.0))
+                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            );
+            body.label(
+                egui::RichText::new("Credits")
+                    .font(theme::semibold(15.0))
+                    .color(palette.text),
+            );
+            body.add_space(2.0);
+            body.label(
+                egui::RichText::new(title)
+                    .font(theme::regular(12.0))
+                    .color(palette.secondary),
+            );
+            body.add_space(10.0);
+            let scroll_h = (card.height() - 108.0).max(52.0);
+            egui::ScrollArea::vertical()
+                .id_salt("ytm-credits-scroll")
+                .max_height(scroll_h)
+                .auto_shrink([false, true])
+                .show(&mut body, |ui| match &state {
+                    CreditsState::Loading => {
+                        ui.label(
+                            egui::RichText::new("Loading…")
+                                .font(theme::regular(13.0))
+                                .color(palette.secondary),
+                        );
+                    }
+                    CreditsState::Failed(error) => {
+                        ui.label(
+                            egui::RichText::new(error)
+                                .font(theme::regular(13.0))
+                                .color(palette.secondary),
+                        );
+                    }
+                    CreditsState::Loaded(sections) if sections.is_empty() => {
+                        ui.label(
+                            egui::RichText::new("No credits available for this song.")
+                                .font(theme::regular(13.0))
+                                .color(palette.secondary),
+                        );
+                    }
+                    CreditsState::Loaded(sections) => {
+                        for (i, section) in sections.iter().enumerate() {
+                            if i > 0 {
+                                ui.add_space(10.0);
+                            }
+                            ui.label(
+                                egui::RichText::new(&section.title)
+                                    .font(theme::semibold(13.0))
+                                    .color(palette.text),
+                            );
+                            for line in &section.lines {
+                                ui.label(
+                                    egui::RichText::new(line)
+                                        .font(theme::regular(13.0))
+                                        .color(palette.secondary),
+                                );
+                            }
+                        }
+                    }
+                });
+            let buttons = egui::Rect::from_min_max(
+                egui::pos2(card.left() + 16.0, card.bottom() - 46.0),
+                egui::pos2(card.right() - 16.0, card.bottom() - 16.0),
+            );
+            let mut row = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(buttons)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            );
+            close |= widgets::chip(&mut row, &palette, "Close", true).clicked();
+        });
+    if dismissed || close || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.credits_popup = None;
     }
 }
 

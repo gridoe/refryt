@@ -537,6 +537,20 @@ impl Default for NewPlaylistKind {
     }
 }
 
+/// The song credits modal's live state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CreditsState {
+    Loading,
+    Loaded(Vec<crate::model::CreditSection>),
+    Failed(String),
+}
+
+pub(crate) struct CreditsPopup {
+    pub video_id: String,
+    pub title: String,
+    pub state: CreditsState,
+}
+
 /// The playlist rename modal's live fields.
 pub(crate) struct PlaylistEditor {
     pub id: String,
@@ -1966,6 +1980,8 @@ pub struct App {
     /// A page's description, while its Info popup is open. Set by the header ••• menu's Info
     /// item; cleared by the popup's Close button.
     pub(crate) page_info: Option<String>,
+    /// The song credits modal (`MPTC<videoId>`).
+    pub(crate) credits_popup: Option<CreditsPopup>,
     /// The keyboard-shortcut cheatsheet is open. Opened by `?`/F1 and the account menu, closed by
     /// the modal itself.
     pub(crate) help_open: bool,
@@ -2471,6 +2487,7 @@ impl App {
             lyrics_scroll_reset: false,
             lyrics_active: None,
             page_info: None,
+            credits_popup: None,
             help_open: false,
             whats_new_open,
             settings_tab: ui::settings::SettingsTab::default(),
@@ -6182,6 +6199,22 @@ impl App {
                 Event::ArtistPlaysCounted { id, highlight } => {
                     self.artist_plays = Some((id, highlight));
                 }
+                Event::TrackCreditsLoaded { video_id, sections } => {
+                    if let Some(popup) = self.credits_popup.as_mut()
+                        && popup.video_id == video_id
+                    {
+                        popup.state = CreditsState::Loaded(sections);
+                    }
+                }
+                Event::TrackCreditsFailed { video_id, error } => {
+                    tracing::warn!(%video_id, %error, "could not load song credits");
+                    if let Some(popup) = self.credits_popup.as_mut()
+                        && popup.video_id == video_id
+                    {
+                        popup.state =
+                            CreditsState::Failed(failure_text("Could not load credits", &error));
+                    }
+                }
                 Event::PlaylistCreated { title, video_count } => {
                     let message = match video_count {
                         0 => format!("Created “{title}”"),
@@ -7654,6 +7687,14 @@ impl App {
             }
             RowAction::GoToAlbum(id) => self.navigate(Route::Album(id)),
             RowAction::GoToArtist(id) => self.navigate(Route::Artist(id)),
+            RowAction::ViewCredits { video_id, title } => {
+                self.credits_popup = Some(CreditsPopup {
+                    video_id: video_id.clone(),
+                    title,
+                    state: CreditsState::Loading,
+                });
+                self.backend.fetch_track_credits(video_id);
+            }
             RowAction::CopyLink(id) => {
                 self.backend.copy_text(crate::model::track_url(&id));
                 self.toast("Link copied");
@@ -9607,6 +9648,7 @@ impl eframe::App for App {
         ui::crash::modal(self, ui);
         ui::update::modal(self, ui);
         ui::whats_new::modal(self, ui);
+        ui::credits_popup(self, ui);
 
         if !self.decorated && !maximized {
             chrome::resize_handles(ui);

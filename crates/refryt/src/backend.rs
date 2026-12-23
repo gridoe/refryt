@@ -297,6 +297,14 @@ pub enum Event {
     SongDetailsSaved {
         done: bool,
     },
+    TrackCreditsLoaded {
+        video_id: String,
+        sections: Vec<crate::model::CreditSection>,
+    },
+    TrackCreditsFailed {
+        video_id: String,
+        error: String,
+    },
     PlaylistCreated {
         title: String,
         video_count: usize,
@@ -1987,6 +1995,21 @@ impl Backend {
                 Default::default()
             });
             Self::emit(&tx, &ctx, Event::HistoryChecked { found, ok });
+        });
+    }
+
+    /// Fetch a song's credits (`MPTC<videoId>`). Works signed out.
+    pub fn fetch_track_credits(&self, video_id: String) {
+        let (api, tx, ctx) = (Arc::clone(&self.api), self.tx.clone(), self.ctx.clone());
+        self.rt.spawn(async move {
+            let event = match api.track_credits(&video_id).await {
+                Ok(sections) => Event::TrackCreditsLoaded { video_id, sections },
+                Err(e) => Event::TrackCreditsFailed {
+                    video_id,
+                    error: format!("{e:#}"),
+                },
+            };
+            Self::emit(&tx, &ctx, event);
         });
     }
 
