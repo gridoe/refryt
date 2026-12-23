@@ -2169,6 +2169,8 @@ pub(crate) struct PageHeader<'a> {
     pub credit_pt: f32,
     /// Play button diameter. `None` draws no Play — the artist page brings its own buttons.
     pub play_size: Option<f32>,
+    /// Whether a quiet shuffle button follows Play.
+    pub shuffle: bool,
     /// Whether the track currently loaded is one of this page's own and is actively playing
     /// (not paused) — paints the button as Pause rather than Play. Ignored when `play_size` is
     /// `None`.
@@ -2185,6 +2187,7 @@ pub(crate) struct PageHeader<'a> {
 /// menu, a clicked artist link, and the text anchor for pages with custom buttons.
 pub(crate) struct HeaderOutcome {
     pub play: bool,
+    pub shuffle: bool,
     pub save: bool,
     pub dots: Option<egui::Response>,
     pub link: Option<Route>,
@@ -2221,6 +2224,9 @@ const DESCRIPTION_AIR: f32 = 6.0;
 const LINE_GAP: f32 = 19.0;
 /// The artist page's audience line, and the stats page's rank: a point over the other credits.
 const SECOND_PLAIN_PT: f32 = 14.0;
+/// The header's shuffle glyph, and the air on either side of its button.
+const SHUFFLE_PT: f32 = 20.0;
+const SHUFFLE_GAP: f32 = 8.0;
 
 /// One header for the album, playlist and artist pages: wash, art, type line, title, artist
 /// line, meta, and — for the releases — the Play / Save / ••• row on its own baseline.
@@ -2528,6 +2534,7 @@ pub(crate) fn page_header(
 
     let mut outcome = HeaderOutcome {
         play: false,
+        shuffle: false,
         save: false,
         dots: None,
         link,
@@ -2557,7 +2564,25 @@ pub(crate) fn page_header(
     {
         outcome.play = true;
     }
-    controls.add_space(12.0);
+    if h.shuffle {
+        use widgets::Hint as _;
+        controls.add_space(SHUFFLE_GAP);
+        if widgets::icon_button(
+            &mut controls,
+            palette,
+            crate::icons::Icon::Shuffle,
+            SHUFFLE_PT,
+            false,
+        )
+        .hint("Shuffle play")
+        .clicked()
+        {
+            outcome.shuffle = true;
+        }
+        controls.add_space(SHUFFLE_GAP);
+    } else {
+        controls.add_space(12.0);
+    }
     if let Some(in_library) = h.save_in_library {
         if widgets::chip(
             &mut controls,
@@ -2624,6 +2649,8 @@ pub(crate) enum HeaderControls {
     /// Play alone. Save and ••• come or go with the account and the page, so they arrive beside
     /// it rather than as grey shapes that may not turn into anything — an album or playlist.
     PlayOnly,
+    /// Play and the shuffle beside it — a playlist.
+    PlayAndShuffle,
     /// Shuffle and sort, which the page always has, drawn for real but dimmed: the liked-by-artist
     /// page.
     ShuffleAndSort,
@@ -2774,6 +2801,19 @@ pub(crate) fn skeleton_page_header(ui: &mut egui::Ui, palette: &theme::Palette, 
     x += DETAIL_PLAY_PT + 12.0;
     match h.controls {
         HeaderControls::PlayOnly => {}
+        HeaderControls::PlayAndShuffle => {
+            // Where `page_header` puts it, dimmed until there are songs behind it.
+            if visible {
+                let side = SHUFFLE_PT + 14.0;
+                let at = egui::pos2(x - 12.0 + SHUFFLE_GAP + side / 2.0, mid);
+                crate::icons::Icon::Shuffle
+                    .image(palette.secondary.gamma_multiply(0.45), SHUFFLE_PT)
+                    .paint_at(
+                        ui,
+                        egui::Rect::from_center_size(at, egui::vec2(SHUFFLE_PT, SHUFFLE_PT)),
+                    );
+            }
+        }
         HeaderControls::ShuffleAndSort => {
             // The page's two icons ride just past Play's row end, 34 pt boxes (20 pt glyphs),
             // as `artist_liked` places them.

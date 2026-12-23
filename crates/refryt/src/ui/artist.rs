@@ -594,6 +594,7 @@ fn circle_header(app: &mut App, ui: &mut egui::Ui) {
                 // Play, Mix, Shuffle, Subscribe and ••• are this page's own row below, not
                 // `page_header`'s Play/Save/•••.
                 play_size: None,
+                shuffle: false,
                 playing: false,
                 save_in_library: None,
                 dots: false,

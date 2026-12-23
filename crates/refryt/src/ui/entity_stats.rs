@@ -139,6 +139,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, report: &EntityReport) {
                 credit_air: 5.6,
                 credit_pt: 15.0,
                 play_size: (!queue.is_empty()).then_some(crate::ui::DETAIL_PLAY_PT),
+                shuffle: false,
                 playing,
                 save_in_library: None,
                 dots: false,

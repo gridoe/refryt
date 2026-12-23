@@ -184,6 +184,7 @@ fn header(
                 credit_air: 4.0,
                 credit_pt: 13.0,
                 play_size: Some(crate::ui::DETAIL_PLAY_PT),
+                shuffle: false,
                 playing,
                 save_in_library: None,
                 dots: false,

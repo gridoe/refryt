@@ -21,7 +21,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
                 description: true,
                 credit_line: false,
                 credit_air: 4.0,
-                controls: crate::ui::HeaderControls::PlayOnly,
+                controls: crate::ui::HeaderControls::PlayAndShuffle,
             },
         );
         ui.add_space(10.0);
@@ -351,6 +351,7 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
                 credit_air: 4.0,
                 credit_pt: 13.0,
                 play_size: Some(crate::ui::DETAIL_PLAY_PT),
+                shuffle: true,
                 playing,
                 save_in_library: signed_in
                     .then(|| write.is_some().then_some(in_library))
@@ -445,6 +446,15 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
         } else {
             app.start_from(tracks, 0);
         }
+    }
+    if out.shuffle {
+        // The same path as the menu's "Shuffle play".
+        let tracks = app
+            .playlist
+            .as_ref()
+            .map(|pl| pl.tracks.items.clone())
+            .unwrap_or_default();
+        app.row_action(crate::ui::RowAction::PageShuffle(tracks));
     }
     // A mix/radio playlist has no fixed track list to sort — see `Playlist::is_expanding`'s
     // own doc comment — so the control simply doesn't render for one.
