@@ -119,8 +119,7 @@ const MAX_REPLY_HEADERS: u32 = 256 * 1024;
 fn http_client_for(page_id: Option<&str>) -> Result<ytmapi_rs::Client> {
     let headers = default_headers(page_id);
 
-    let inner = reqwest::Client::builder()
-        .use_rustls_tls()
+    let inner = crate::http::client()
         .gzip(true)
         .http2_max_header_list_size(MAX_REPLY_HEADERS)
         .cookie_store(true)
