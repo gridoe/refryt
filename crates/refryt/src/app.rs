@@ -568,6 +568,14 @@ pub(crate) struct PlaylistEditor {
     pub art: Option<Arc<str>>,
 }
 
+/// What a playlist said before an edit still waiting on YouTube.
+struct EditRevert {
+    id: String,
+    title: String,
+    description: String,
+    privacy: Option<crate::model::PlaylistPrivacy>,
+}
+
 /// Where the app is looking right now. `Search` carries no payload: the editable query lives in
 /// `App::query`, so the box in the titlebar and the route never disagree.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -878,7 +886,7 @@ impl History {
 
 /// Every song on the kept pages, so a rating or a library change reaches them too.
 fn for_each_kept_track(kept: &mut PageCache, mut f: impl FnMut(&mut Track)) {
-    for artist in kept.artists.values_mut() {
+    for (artist, _) in kept.artists.values_mut() {
         artist.top_songs.iter_mut().for_each(&mut f);
         for shelf in Arc::make_mut(&mut artist.shelves) {
             shelf
@@ -888,7 +896,7 @@ fn for_each_kept_track(kept: &mut PageCache, mut f: impl FnMut(&mut Track)) {
                 .for_each(&mut f);
         }
     }
-    for album in kept.albums.values_mut() {
+    for (album, _) in kept.albums.values_mut() {
         album.tracks.iter_mut().for_each(&mut f);
     }
     for page in kept.playlists.values_mut() {
@@ -1838,6 +1846,9 @@ pub struct App {
     /// never kept for the next.
     artist_epoch: u64,
     album_epoch: u64,
+    /// When each open page was read from YouTube, or asked for.
+    artist_read_at: Instant,
+    album_read_at: Instant,
     playlist_epoch: u64,
     /// How the open playlist page stands, when it came from the cache.
     playlist_kept: Kept,
@@ -1969,8 +1980,8 @@ pub struct App {
     pub(crate) playlist_duplicate: Option<DuplicatePrompt>,
     /// A playlist whose editor should open as soon as its page loads (Edit from the rail).
     edit_on_load: Option<String>,
-    /// The title a rename is reverting to if YouTube refuses it: (id, old title).
-    edit_revert: Option<(String, String, Option<crate::model::PlaylistPrivacy>)>,
+    /// The fields an edit goes back to if YouTube refuses it.
+    edit_revert: Option<EditRevert>,
     /// Playlists fetched for the sidebar's context menu, so it can offer the page's track
     /// actions (shuffle, mix, queue, save) without opening the page. Bounded.
     pub(crate) rail_cache: std::collections::HashMap<String, crate::model::Playlist>,
@@ -2485,6 +2496,8 @@ impl App {
             kept: PageCache::default(),
             artist_epoch: 0,
             album_epoch: 0,
+            artist_read_at: Instant::now(),
+            album_read_at: Instant::now(),
             playlist_epoch: 0,
             playlist_kept: Kept::No,
             playlist_paged: false,
@@ -4475,7 +4488,9 @@ impl App {
         self.keep_artist();
         self.artist_plays = None;
         self.backend.count_artist_plays(id.clone());
-        self.artist = self.kept.artists.take(&id);
+        let kept = (self.kept.artists).take_fresh(&id, page_cache::FRESH_FOR, |p| p.1);
+        self.artist_read_at = kept.as_ref().map_or_else(Instant::now, |p| p.1);
+        self.artist = kept.map(|p| p.0);
         self.artist_error = None;
         self.artist_loading = self.artist.is_none();
         self.artist_for = Some(id.clone());
@@ -4500,7 +4515,7 @@ impl App {
         if self.artist_epoch == self.account_epoch
             && let (Some(id), Some(artist)) = (self.artist_for.take(), self.artist.take())
         {
-            self.kept.artists.put(id, artist, 1);
+            self.kept.artists.put(id, (artist, self.artist_read_at), 1);
         }
     }
 
@@ -4508,7 +4523,7 @@ impl App {
         if self.album_epoch == self.account_epoch
             && let (Some(id), Some(album)) = (self.album_for.take(), self.album.take())
         {
-            self.kept.albums.put(id, album, 1);
+            self.kept.albums.put(id, (album, self.album_read_at), 1);
         }
     }
 
@@ -4600,7 +4615,9 @@ impl App {
             return;
         }
         self.keep_album();
-        self.album = self.kept.albums.take(&id);
+        let kept = (self.kept.albums).take_fresh(&id, page_cache::FRESH_FOR, |p| p.1);
+        self.album_read_at = kept.as_ref().map_or_else(Instant::now, |p| p.1);
+        self.album = kept.map(|p| p.0);
         self.album_error = None;
         self.album_loading = self.album.is_none();
         self.album_for = Some(id.clone());
@@ -7163,14 +7180,15 @@ impl App {
                 }
                 Event::PlaylistEditFailed { id, error } => {
                     tracing::warn!(%id, %error, "playlist update refused");
-                    if let Some((revert_id, old_title, old_privacy)) = self.edit_revert.take()
-                        && revert_id == id
+                    if let Some(old) = self.edit_revert.take()
+                        && old.id == id
                     {
-                        self.set_playlist_title(&id, old_title);
+                        self.set_playlist_title(&id, old.title);
                         if let Some(pl) = self.playlist.as_mut()
                             && pl.id == id
                         {
-                            pl.privacy = old_privacy;
+                            pl.description = Some(old.description).filter(|d| !d.is_empty());
+                            pl.privacy = old.privacy;
                         }
                     }
                     self.toast_error(&failure_text("Could not update the playlist", &error));
@@ -8443,7 +8461,7 @@ impl App {
         };
         mark(&mut self.results.items);
         self.for_each_feed_shelf_mut(|shelf| mark(&mut shelf.items));
-        for artist in self.kept.artists.values_mut() {
+        for (artist, _) in self.kept.artists.values_mut() {
             if artist.id == channel_id {
                 artist.actions.subscribed = Some(subscribed);
             }
@@ -8870,11 +8888,12 @@ impl App {
             self.toast("Playlist updated");
             return;
         }
-        self.edit_revert = Some((
-            editor.id.clone(),
-            editor.original_title,
-            editor.original_privacy,
-        ));
+        self.edit_revert = Some(EditRevert {
+            id: editor.id.clone(),
+            title: editor.original_title,
+            description: editor.original_description,
+            privacy: editor.original_privacy,
+        });
         self.backend
             .update_playlist(editor.id, title, changed_description, changed_privacy);
     }

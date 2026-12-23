@@ -3,7 +3,7 @@
 //! The open page lives in the app's own fields; a page comes here when it is left and is taken
 //! out again when it is opened, so there is only ever one copy of it to keep up to date.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::app::PlaylistSort;
 use crate::innertube::Suggestions;
@@ -21,6 +21,10 @@ pub const PLAYLIST_SONGS: usize = 5000;
 /// How long a kept playlist that can't be read again behind itself is shown before it is
 /// fetched afresh, as it may have been changed somewhere else.
 pub const STANDS_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// The same for an album or an artist. They seldom change, but an app left in the tray for days
+/// must still notice a new release.
+pub const FRESH_FOR: Duration = Duration::from_secs(60 * 60);
 
 /// The least recently left page goes first, once there are too many or they weigh too much.
 pub struct RouteCache<V> {
@@ -62,6 +66,16 @@ impl<V> RouteCache<V> {
         self.entries.retain(|(k, _, _)| !gone(k));
     }
 
+    /// [`Self::take`], for a page that is not to be older than `limit` by its `read_at`.
+    pub fn take_fresh(
+        &mut self,
+        id: &str,
+        limit: Duration,
+        read_at: impl Fn(&V) -> Instant,
+    ) -> Option<V> {
+        self.take(id).filter(|page| read_at(page).elapsed() < limit)
+    }
+
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
         self.entries.iter_mut().map(|(_, v, _)| v)
     }
@@ -80,7 +94,7 @@ pub struct KeptPlaylist {
     pub related: Vec<Shelf>,
     /// Later pages were loaded onto it.
     pub paged: bool,
-    pub read_at: std::time::Instant,
+    pub read_at: Instant,
 }
 
 impl KeptPlaylist {
@@ -105,8 +119,9 @@ pub enum Kept {
 }
 
 pub struct PageCache {
-    pub albums: RouteCache<Album>,
-    pub artists: RouteCache<Artist>,
+    /// With when each was read from YouTube.
+    pub albums: RouteCache<(Album, Instant)>,
+    pub artists: RouteCache<(Artist, Instant)>,
     pub playlists: RouteCache<KeptPlaylist>,
 }
 
@@ -169,6 +184,16 @@ mod tests {
         assert_eq!(c.take("c"), Some('C'));
     }
 
+    #[test]
+    fn a_page_read_too_long_ago_is_not_shown() {
+        let mut c = RouteCache::new(2, 2);
+        let now = Instant::now();
+        c.put("a".into(), ('a', now), 1);
+        assert_eq!(c.take_fresh("a", FRESH_FOR, |p| p.1), Some(('a', now)));
+        c.put("a".into(), ('a', now), 1);
+        assert_eq!(c.take_fresh("a", Duration::ZERO, |p| p.1), None);
+    }
+
     fn playlist(id: &str) -> Playlist {
         Playlist {
             id: id.to_owned(),
@@ -180,6 +205,7 @@ mod tests {
             duration_text: None,
             track_count: None,
             thumbnail: None,
+            privacy: None,
             editable: false,
             in_library: false,
             library_add: None,
@@ -200,7 +226,7 @@ mod tests {
             suggestions: None,
             related: Vec::new(),
             paged,
-            read_at: std::time::Instant::now(),
+            read_at: Instant::now(),
         };
         let d = PlaylistSort::Default;
         assert!(kept("VLPLx", false, d).can_reread(d));
@@ -220,7 +246,7 @@ mod tests {
             suggestions: None,
             related: Vec::new(),
             paged: false,
-            read_at: std::time::Instant::now(),
+            read_at: Instant::now(),
         };
         c.playlists.put("VLPLabc".into(), kept, 1);
         c.forget_playlist("PLabc");
