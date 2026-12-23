@@ -119,6 +119,7 @@ fn menu_label(text: &str) -> String {
 /// What choosing a tray menu item — or clicking the icon itself — means for the app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayAction {
+    // These three also come from Windows' taskbar buttons (`taskbar`).
     PlayPause,
     Next,
     Previous,
