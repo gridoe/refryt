@@ -3882,6 +3882,11 @@ impl App {
                             player.set_paused(true);
                         }
                         self.toast("Sleep timer stopped at end of song");
+                    } else if state.paused {
+                        // Paused in the song's last half second, by hand or by the sleep timer.
+                        // With only its audio buffer left to play, mpv ends the file rather than
+                        // hold it, and going on would start the next song against the pause.
+                        tracing::debug!("the song ended while paused; staying on it");
                     } else if self.repeat == RepeatMode::One {
                         if let Some(current) = self.q.current() {
                             self.play_index(current);
