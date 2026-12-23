@@ -54,6 +54,13 @@ pub struct Track {
     pub local_path: Option<Arc<std::path::Path>>,
 }
 
+/// One section of a song's credits dialog (for example "Written by" and its names).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreditSection {
+    pub title: String,
+    pub lines: Vec<String>,
+}
+
 /// Your rating of a song, as the row's like button reports it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LikeStatus {

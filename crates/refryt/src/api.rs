@@ -1446,6 +1446,17 @@ impl Api {
             .with_context(|| format!("could not create the playlist {title}"))
     }
 
+    /// Fetch a song's credits dialog (`MPTC<videoId>`). Works signed out.
+    pub async fn track_credits(&self, video_id: &str) -> Result<Vec<model::CreditSection>> {
+        let json = self
+            .run_browse_owned(
+                BrowseQuery::feed_owned(format!("MPTC{video_id}")),
+                "track credits",
+            )
+            .await?;
+        Ok(innertube::parse_track_credits(&json))
+    }
+
     /// Run a raw browse against whichever client is current.
     pub(crate) async fn browse(&self, browse_id: &'static str) -> Result<serde_json::Value> {
         self.run_browse(BrowseQuery::feed(browse_id), browse_id)

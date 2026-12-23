@@ -1,0 +1,188 @@
+{
+  "responseContext": {
+    "visitorData": "REDACTED",
+    "serviceTrackingParams": [
+      {
+        "service": "GFEEDBACK",
+        "params": [
+          {
+            "key": "browse_id",
+            "value": "MPTC9RfVp-GhKfs"
+          },
+          {
+            "key": "browse_id_prefix",
+            "value": ""
+          },
+          {
+            "key": "logged_in",
+            "value": "0"
+          }
+        ]
+      },
+      {
+        "service": "CSI",
+        "params": [
+          {
+            "key": "c",
+            "value": "WEB_REMIX"
+          },
+          {
+            "key": "cver",
+            "value": "1.20260901.12.00"
+          },
+          {
+            "key": "yt_li",
+            "value": "0"
+          },
+          {
+            "key": "GetBrowseTrackCreditsPage_rid",
+            "value": "0x6712ec27e5f973b3"
+          }
+        ]
+      },
+      {
+        "service": "ECATCHER",
+        "params": [
+          {
+            "key": "client.version",
+            "value": "1.20000101"
+          },
+          {
+            "key": "client.name",
+            "value": "WEB_REMIX"
+          }
+        ]
+      }
+    ],
+    "responseId": "IhMI2bft4uTpmAMV0csQBh2AYAho"
+  },
+  "onResponseReceivedActions": [
+    {
+      "openPopupAction": {
+        "popup": {
+          "dismissableDialogRenderer": {
+            "title": "Song credits",
+            "sections": [
+              {
+                "dismissableDialogContentSectionRenderer": {
+                  "title": {
+                    "runs": [
+                      {
+                        "text": "Performed by"
+                      }
+                    ]
+                  },
+                  "subtitle": {
+                    "runs": [
+                      {
+                        "text": "Radiohead"
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "dismissableDialogContentSectionRenderer": {
+                  "title": {
+                    "runs": [
+                      {
+                        "text": "Written by"
+                      }
+                    ]
+                  },
+                  "subtitle": {
+                    "runs": [
+                      {
+                        "text": "Colin Greenwood"
+                      },
+                      {
+                        "text": "\n"
+                      },
+                      {
+                        "text": "Ed O'Brien"
+                      },
+                      {
+                        "text": "\n"
+                      },
+                      {
+                        "text": "Jonny Greenwood"
+                      },
+                      {
+                        "text": "\n"
+                      },
+                      {
+                        "text": "Phil Selway"
+                      },
+                      {
+                        "text": "\n"
+                      },
+                      {
+                        "text": "Thom Yorke"
+                      },
+                      {
+                        "text": "\n"
+                      },
+                      {
+                        "text": "Albert Hammond"
+                      },
+                      {
+                        "text": "\n"
+                      },
+                      {
+                        "text": "Mike Hazlewood"
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "dismissableDialogContentSectionRenderer": {
+                  "title": {
+                    "runs": [
+                      {
+                        "text": "Produced by"
+                      }
+                    ]
+                  },
+                  "subtitle": {
+                    "runs": [
+                      {
+                        "text": "Paul Kolderie"
+                      },
+                      {
+                        "text": "\n"
+                      },
+                      {
+                        "text": "Sean Slade"
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "dismissableDialogContentSectionRenderer": {
+                  "title": {
+                    "runs": [
+                      {
+                        "text": "Music metadata provided by"
+                      }
+                    ]
+                  },
+                  "subtitle": {
+                    "runs": [
+                      {
+                        "text": "XL Recordings"
+                      }
+                    ]
+                  }
+                }
+              }
+            ],
+            "displayStyle": "DISMISSABLE_DIALOG_DISPLAY_STYLE_TRACK_CREDITS"
+          }
+        },
+        "popupType": "DIALOG"
+      }
+    }
+  ]
+}

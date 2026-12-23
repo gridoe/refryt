@@ -1582,6 +1582,41 @@ fn playlist_privacy(root: &Value, subtitle: &str) -> Option<crate::model::Playli
         .find_map(crate::model::PlaylistPrivacy::parse)
 }
 
+/// A song's credits dialog from `browseId: "MPTC<videoId>"`. Tolerantly reads
+/// `dismissableDialogRenderer.sections`, splitting each section's subtitle on newlines.
+pub fn parse_track_credits(root: &Value) -> Vec<crate::model::CreditSection> {
+    let Some(dialog) = find_key(root, "dismissableDialogRenderer") else {
+        return Vec::new();
+    };
+    let Some(sections) = dialog.get("sections").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in sections {
+        let Some(section) = entry.get("dismissableDialogContentSectionRenderer") else {
+            continue;
+        };
+        let title = section
+            .get("title")
+            .map(text)
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        let lines: Vec<String> = section
+            .get("subtitle")
+            .map(text)
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !title.is_empty() && !lines.is_empty() {
+            out.push(crate::model::CreditSection { title, lines });
+        }
+    }
+    out
+}
+
 pub fn parse_playlist(root: &Value) -> Option<PlaylistPage> {
     let header = find_key(root, "musicResponsiveHeaderRenderer")?;
     let title = non_empty(text(header.get("title")?))?;
@@ -5556,5 +5591,42 @@ mod tests {
             }}
         ]});
         assert_eq!(parse_playlist(&unknown).unwrap().privacy, None);
+    }
+
+    #[test]
+    fn track_credits_parse_from_captured_fixture() {
+        let raw: Value = serde_json::from_str(include_str!("../fixtures/track-credits-creep.json"))
+            .expect("fixture parses");
+        let sections = parse_track_credits(&raw);
+        assert_eq!(sections.len(), 4);
+        assert_eq!(sections[0].title, "Performed by");
+        assert_eq!(sections[0].lines, vec!["Radiohead"]);
+        assert_eq!(sections[1].title, "Written by");
+        assert_eq!(sections[1].lines.len(), 7);
+        assert_eq!(sections[1].lines[0], "Colin Greenwood");
+        assert_eq!(sections[1].lines[6], "Mike Hazlewood");
+        assert_eq!(sections[2].title, "Produced by");
+        assert_eq!(sections[2].lines, vec!["Paul Kolderie", "Sean Slade"]);
+        assert_eq!(sections[3].title, "Music metadata provided by");
+        assert_eq!(sections[3].lines, vec!["XL Recordings"]);
+    }
+
+    #[test]
+    fn track_credits_tolerate_missing_or_empty_sections() {
+        assert!(parse_track_credits(&serde_json::json!({})).is_empty());
+        assert!(
+            parse_track_credits(&serde_json::json!({
+                "onResponseReceivedActions": [{
+                    "openPopupAction": {"popup": {"dismissableDialogRenderer": {"sections": [
+                        {"otherRenderer": {}},
+                        {"dismissableDialogContentSectionRenderer": {
+                            "title": {"runs": [{"text": "Written by"}]},
+                            "subtitle": {"runs": [{"text": " \n "}]}
+                        }}
+                    ]}}}
+                }]
+            }))
+            .is_empty()
+        );
     }
 }
