@@ -1666,7 +1666,7 @@ pub struct App {
     /// pick replaces an older one, as `pending_card_play` does.
     pending_page_action: Option<(String, crate::ui::PageThen)>,
 
-    /// The app's own icon, as a texture for the Settings page's branding and the startup splash.
+    /// The app's own icon, as a texture for the Settings page's branding.
     /// Loaded once, lazily (whichever of the two needs it first fills it in rather than doing it
     /// at startup), and kept for the rest of the session.
     pub(crate) logo: Option<egui::TextureHandle>,

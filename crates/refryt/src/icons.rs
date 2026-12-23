@@ -51,6 +51,7 @@ icons! {
     ListMusic => "list-music",
     LoaderCircle => "loader-circle",
     LogOut => "log-out",
+    Logo => "logo",
     MicVocal => "mic-vocal",
     Maximize => "maximize",
     Maximize2 => "maximize-2",
