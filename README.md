@@ -175,6 +175,7 @@ Prefer to build it yourself? See [Build from source](#build-from-source).
 | Ctrl + S | Shuffle |
 | Ctrl + R | Cycle repeat mode |
 | Ctrl + K or Ctrl + L | Jump to search |
+| Ctrl + F | Search in the open playlist |
 | ? or F1 | Show the full list |
 
 On macOS, Ctrl is Cmd. One click selects a song and two play it, as in Spotify; a setting makes one click play.

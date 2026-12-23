@@ -2785,6 +2785,25 @@ impl App {
         });
     }
 
+    /// Ctrl+F: search in the open playlist, or on any other page the search at the top.
+    fn find(&mut self, ctx: &egui::Context) {
+        let covered = self.fs.open
+            || self.help_open
+            || self.credits_popup.is_some()
+            || self.new_playlist.is_some()
+            || self.playlist_edit.is_some();
+        if covered {
+            return;
+        }
+        if matches!(self.history.current(), Route::Playlist(_)) && self.playlist.is_some() {
+            self.playlist_search.focus();
+            // The field is in the playlist's header, which may have been scrolled away.
+            self.scroll_to_top = true;
+        } else {
+            ctx.memory_mut(|m| m.request_focus(crate::ui::topbar::search_id()));
+        }
+    }
+
     /// Keyboard shortcuts. Space is play/pause, unless a text field has focus — otherwise it
     /// would be impossible to type a space into the search box.
     /// Spotify's own desktop defaults, kept identical rather than invented, so the muscle
@@ -2792,6 +2811,11 @@ impl App {
     /// OS actually uses (Ctrl on Windows/Linux, ⌘ on macOS) — the same reasoning Spotify's own
     /// shortcuts follow across platforms.
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        // From a text field too: it only moves to another. macOS has it as ⌘F in its menu bar.
+        #[cfg(not(target_os = "macos"))]
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+            self.find(ctx);
+        }
         let typing = ctx.memory(|m| m.focused().is_some());
         if typing {
             return;
@@ -3200,9 +3224,7 @@ impl App {
                         self.navigate(Route::History);
                     }
                 }
-                Command::Search => {
-                    ctx.memory_mut(|m| m.request_focus(crate::ui::topbar::search_id()));
-                }
+                Command::Search => self.find(ctx),
                 Command::Queue => self.upnext_open = !self.upnext_open,
                 Command::Lyrics => self.toggle_lyrics(),
                 Command::FullscreenPlayer => {
@@ -9561,7 +9583,8 @@ impl App {
 /// moves there and stays, no click) — how a screenshot
 /// run opens a right-click menu, which nothing outside the app can do on Wayland. A `button`
 /// of `scroll:<dy>` scrolls the wheel by that many points there instead (negative is down),
-/// `type:<text>` types that text into whatever has the focus,
+/// `type:<text>` types that text into whatever has the focus, `key:<name>` presses a key by
+/// egui's name for it (`key:ctrl+F` with Ctrl held),
 /// and `drag:<x2>:<y2>` presses at the point, moves to the second one and releases there,
 /// spread over a few frames the way a real drag is.
 #[cfg(debug_assertions)]
@@ -9573,6 +9596,8 @@ fn scripted_input(raw_input: &mut egui::RawInput) {
         Click,
         Scroll(f32),
         Type(&'static str),
+        Key(egui::Key, egui::Modifiers),
+        LetGo,
         Press,
         Move,
         Release,
@@ -9621,6 +9646,16 @@ fn scripted_input(raw_input: &mut egui::RawInput) {
                 out.push((x, y, primary, Act::Type(text), at));
                 continue;
             }
+            if let Some(name) = kind.and_then(|k| k.strip_prefix("key:")) {
+                let (name, modifiers) = match name.strip_prefix("ctrl+") {
+                    Some(rest) => (rest, egui::Modifiers::CTRL | egui::Modifiers::COMMAND),
+                    None => (name, egui::Modifiers::NONE),
+                };
+                if let Some(key) = egui::Key::from_name(name) {
+                    out.push((x, y, primary, Act::Key(key, modifiers), at));
+                }
+                continue;
+            }
             let button = match kind {
                 Some("secondary") => egui::PointerButton::Secondary,
                 _ => primary,
@@ -9660,6 +9695,23 @@ fn scripted_input(raw_input: &mut egui::RawInput) {
         Act::Press => raw_input.events.push(press(true)),
         Act::Move => {}
         Act::Type(text) => raw_input.events.push(egui::Event::Text(text.to_owned())),
+        Act::Key(key, modifiers) => {
+            let held = egui::Event::ModifiersChanged;
+            raw_input.events.push(held(modifiers));
+            raw_input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+            // Let go a frame later: egui reads the modifiers as the frame ends with them.
+            steps.push((x, y, button, Act::LetGo, 0.0));
+        }
+        Act::LetGo => {
+            let held = egui::Event::ModifiersChanged;
+            raw_input.events.push(held(egui::Modifiers::NONE));
+        }
         Act::Release => raw_input.events.push(press(false)),
     }
 }
