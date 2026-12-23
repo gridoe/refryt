@@ -14,7 +14,6 @@
 use crate::app::{App, PlaylistSort};
 use crate::ui::{ListClick, PAGE_ART_SIZE, failed, track_rows_quiet};
 use crate::widgets;
-use crate::widgets::Hint;
 
 pub fn page(app: &mut App, ui: &mut egui::Ui) {
     if app.artist_loading {
@@ -139,6 +138,7 @@ fn header(
     covers: &[std::sync::Arc<str>],
 ) {
     let playing = app.is_playing_any(tracks);
+    let shuffled = app.q.is_shuffled();
     let out = {
         let crate::app::App {
             palette,
@@ -184,7 +184,8 @@ fn header(
                 credit_air: 4.0,
                 credit_pt: 13.0,
                 play_size: Some(crate::ui::DETAIL_PLAY_PT),
-                shuffle: false,
+                shuffle: Some(shuffled),
+                sort: Some(crate::icons::Icon::ArrowUpDown),
                 playing,
                 save_in_library: None,
                 dots: false,
@@ -197,35 +198,17 @@ fn header(
         ui.add_space(out.art_bottom - art_top + 12.0);
         out
     };
-    // Shuffle and sort as icons on Play's own row — the artist page's Shuffle and the playlist
-    // page's sort, rather than a grey pill no other page has.
-    let mut shuffled = false;
-    if let Some(anchor) = out.controls_end {
-        let rect =
-            egui::Rect::from_min_size(anchor + egui::vec2(-8.0, -16.0), egui::vec2(300.0, 32.0));
-        let mut cui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        let p = app.palette;
-        if widgets::icon_button(&mut cui, &p, crate::icons::Icon::Shuffle, 20.0, false)
-            .hint("Shuffle")
-            .clicked()
-        {
-            shuffled = true;
-        }
-        let labels: Vec<&'static str> = PlaylistSort::ALL.iter().map(|s| s.label()).collect();
-        if let Some(i) = widgets::icon_dropdown(
-            &mut cui,
-            &p,
+    if let Some(button) = &out.sort {
+        let (sort, _) = crate::ui::sort_menu::show(
+            ui,
+            &app.palette,
             ui.id().with("artist-liked-sort-dropdown"),
-            crate::icons::Icon::ArrowUpDown,
-            false,
-            app.artist_liked_sort.label(),
-            &labels,
-        ) {
-            app.artist_liked_sort = PlaylistSort::ALL[i];
+            button,
+            Some(app.artist_liked_sort),
+            None,
+        );
+        if let Some(sort) = sort {
+            app.artist_liked_sort = sort;
         }
     }
     if out.play {
@@ -233,11 +216,11 @@ fn header(
         if app.queue_matches(tracks) {
             app.toggle_playback();
         } else {
-            app.start_from(tracks.to_vec(), 0);
+            app.play_collection(tracks.to_vec());
         }
     }
-    if shuffled {
-        app.shuffle_play(tracks.to_vec());
+    if out.shuffle {
+        app.toggle_shuffle();
     }
     if let Some(route) = out.link {
         app.navigate(route);

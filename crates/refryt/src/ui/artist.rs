@@ -596,7 +596,8 @@ fn circle_header(app: &mut App, ui: &mut egui::Ui) {
                 // Play, Mix, Shuffle, Subscribe and ••• are this page's own row below, not
                 // `page_header`'s Play/Save/•••.
                 play_size: None,
-                shuffle: false,
+                shuffle: None,
+                sort: None,
                 playing: false,
                 save_in_library: None,
                 dots: false,
@@ -771,7 +772,7 @@ fn action_row(app: &mut App, ui: &mut egui::Ui) {
         if app.queue_matches(&tracks) {
             app.toggle_playback();
         } else {
-            app.start_from(tracks, 0);
+            app.play_collection(tracks);
         }
     }
     if let Some(target) = play_target {

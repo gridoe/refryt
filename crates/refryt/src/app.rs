@@ -751,6 +751,75 @@ pub enum PlaylistSort {
     DurationDesc,
 }
 
+/// A seed for a shuffle, different every time.
+fn clock_seed() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e3779b9)
+        .wrapping_add(std::process::id() as u64)
+}
+
+/// The next value of the linear congruential generator the shuffles draw from.
+fn step(x: u64) -> u64 {
+    x.wrapping_mul(0x5851f42d4c957f2d)
+        .wrapping_add(0x14057b7ef767814f)
+}
+
+/// What a playlist can be ordered by, each either way round: the sort menu's rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SortColumn {
+    /// The list's own order.
+    Own,
+    Title,
+    Artist,
+    Album,
+    Duration,
+}
+
+impl SortColumn {
+    pub(crate) const ALL: [SortColumn; 5] = [
+        SortColumn::Own,
+        SortColumn::Title,
+        SortColumn::Artist,
+        SortColumn::Album,
+        SortColumn::Duration,
+    ];
+
+    /// Its two orders, the one a first pick gives first.
+    pub(crate) fn orders(self) -> [PlaylistSort; 2] {
+        match self {
+            SortColumn::Own => [PlaylistSort::Default, PlaylistSort::Reverse],
+            SortColumn::Title => [PlaylistSort::TitleAsc, PlaylistSort::TitleDesc],
+            SortColumn::Artist => [PlaylistSort::ArtistAsc, PlaylistSort::ArtistDesc],
+            SortColumn::Album => [PlaylistSort::AlbumAsc, PlaylistSort::AlbumDesc],
+            SortColumn::Duration => [PlaylistSort::DurationAsc, PlaylistSort::DurationDesc],
+        }
+    }
+
+    /// The row's text while the list is in `current`: the order itself where it is this
+    /// column's, so the menu says which way round it is.
+    pub(crate) fn label(self, current: PlaylistSort) -> &'static str {
+        if self.orders().contains(&current) {
+            return current.label();
+        }
+        match self {
+            SortColumn::Own => PlaylistSort::Default.label(),
+            SortColumn::Title => "Title",
+            SortColumn::Artist => "Artist",
+            SortColumn::Album => "Album",
+            SortColumn::Duration => "Duration",
+        }
+    }
+
+    /// The order picking this column gives: its first, or the other way round where the list is
+    /// already in it.
+    pub(crate) fn picked(self, current: PlaylistSort) -> PlaylistSort {
+        let [first, second] = self.orders();
+        if current == first { second } else { first }
+    }
+}
+
 impl PlaylistSort {
     pub(crate) const ALL: [PlaylistSort; 10] = [
         PlaylistSort::Default,
@@ -6146,7 +6215,7 @@ impl App {
                     if self.queue_matches(&tracks) {
                         self.toggle_playback();
                     } else {
-                        self.start_from(tracks, 0);
+                        self.play_collection(tracks);
                     }
                 }
                 Event::CardTracksReady { .. } => {}
@@ -8323,18 +8392,24 @@ impl App {
         }
     }
 
+    /// Play a whole playlist or album from its Play button: from the top, or with shuffle on from
+    /// a random song, the rest shuffled after it. The queue keeps the list's own order, which is
+    /// what plays on when shuffle is turned off.
+    pub(crate) fn play_collection(&mut self, tracks: Vec<Track>) {
+        let start = if self.q.is_shuffled() && !tracks.is_empty() {
+            (step(clock_seed()) >> 33) as usize % tracks.len()
+        } else {
+            0
+        };
+        self.start_from(tracks, start);
+    }
+
     /// Play `tracks` in random order. Fisher–Yates over a time-seeded LCG — no rand dependency
     /// for one shuffle. A hand-picked queue closes the river, same as `start_from`.
     pub(crate) fn shuffle_play(&mut self, mut tracks: Vec<Track>) {
-        let mut x = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0x9e3779b9)
-            .wrapping_add(std::process::id() as u64);
+        let mut x = clock_seed();
         for i in (1..tracks.len()).rev() {
-            x = x
-                .wrapping_mul(0x5851f42d4c957f2d)
-                .wrapping_add(0x14057b7ef767814f);
+            x = step(x);
             tracks.swap(i, (x >> 33) as usize % (i + 1));
         }
         self.start_from(tracks, 0);
@@ -10719,6 +10794,21 @@ mod tests {
 
     fn queue_ids(ids: &[&str]) -> Vec<Track> {
         ids.iter().map(|s| track(s)).collect()
+    }
+
+    #[test]
+    fn picking_a_sort_column_again_turns_it_round() {
+        let mut seen = Vec::new();
+        for column in SortColumn::ALL {
+            let [first, _] = column.orders();
+            seen.extend([first, column.picked(first)]);
+            assert_eq!(column.picked(column.picked(first)), first);
+            assert_eq!(column.label(first), first.label());
+        }
+        // Between them the columns offer every order there is.
+        for sort in PlaylistSort::ALL {
+            assert_eq!(seen.iter().filter(|s| **s == sort).count(), 1, "{sort:?}");
+        }
     }
 
     /// The bug this fixes: sorting and then choosing Default again left the tracks exactly as
