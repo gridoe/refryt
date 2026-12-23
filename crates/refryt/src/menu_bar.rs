@@ -356,7 +356,7 @@ impl MenuBar {
 
         if changed(|s| s.playing) {
             self.play
-                .set_text(if state.playing { "Pause" } else { "Play" });
+                .set_text(crate::tray::play_pause_label(state.playing));
         }
         if changed(|s| s.has_track) || changed(|s| s.typing) {
             // While typing, the items holding ⌘← ⌘→ ⌘↑ ⌘↓ are disabled, which is what makes AppKit
