@@ -37,6 +37,53 @@ const RETRY_FAILED_AFTER: Duration = Duration::from_secs(60);
 /// they live in their own map and are pruned against the slots.
 const MAX_DOMINANTS: usize = 256;
 
+/// How long after its pixels arrive a cover still fades in over its placeholder. A cover already
+/// in memory when its row scrolls into view never fades.
+pub const ARRIVAL_FADE: Duration = Duration::from_millis(140);
+
+thread_local! {
+    /// Upload times for textures still inside the arrival fade window. UI thread only, matching
+    /// texture handles themselves.
+    static ARRIVED: std::cell::RefCell<Vec<(egui::TextureId, Instant)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn note_arrival(id: egui::TextureId) {
+    let now = Instant::now();
+    ARRIVED.with_borrow_mut(|arrived| {
+        arrived.retain(|&(_, at)| now.duration_since(at) < 4 * ARRIVAL_FADE);
+        arrived.push((id, now));
+    });
+}
+
+fn arrival_curve(elapsed: Duration) -> Option<f32> {
+    if elapsed >= ARRIVAL_FADE {
+        return None;
+    }
+    let t = (elapsed.as_secs_f32() / ARRIVAL_FADE.as_secs_f32()).clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    Some(1.0 - inv * inv * inv * inv * inv)
+}
+
+/// Opacity for a cover texture that may have just arrived, requesting another frame only while
+/// it is still fading in.
+pub fn arrival_alpha(ctx: &egui::Context, id: egui::TextureId) -> f32 {
+    let elapsed = ARRIVED.with_borrow(|arrived| {
+        arrived
+            .iter()
+            .rev()
+            .find(|&&(k, _)| k == id)
+            .map(|&(_, at)| at.elapsed())
+    });
+    match elapsed.and_then(arrival_curve) {
+        Some(alpha) => {
+            ctx.request_repaint();
+            alpha
+        }
+        None => 1.0,
+    }
+}
+
 /// A cover at one particular size and aspect. Two sizes of the same URL are two entries,
 /// deliberately — and so are the square and 16:9 variants, which the server crops differently.
 type Key = (Arc<str>, u32, bool);
@@ -226,6 +273,7 @@ impl Images {
             loaded.image,
             TextureOptions::LINEAR,
         );
+        note_arrival(texture.id());
         self.dominants
             .insert(Arc::clone(&loaded.url), loaded.dominant);
 
@@ -518,6 +566,15 @@ fn dominant_from_pixels(pixels: impl Iterator<Item = [u8; 3]>) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrival_fade_eases_in_and_stops() {
+        assert_eq!(arrival_curve(Duration::ZERO), Some(0.0));
+        let mid = arrival_curve(ARRIVAL_FADE / 2).expect("mid fade");
+        assert!(mid > 0.9 && mid < 1.0, "ease-out-quint midpoint {mid}");
+        assert_eq!(arrival_curve(ARRIVAL_FADE), None);
+        assert_eq!(arrival_curve(ARRIVAL_FADE * 2), None);
+    }
 
     /// A backdrop is the blurred size whatever comes in, opaque, and has lost the cover's edges:
     /// the two halves of a sharp cover meet in a blend.
