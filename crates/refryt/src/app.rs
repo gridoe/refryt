@@ -517,15 +517,24 @@ pub(crate) enum RepeatMode {
 }
 
 /// What confirming the new-playlist modal actually creates.
-#[derive(Default)]
 pub(crate) enum NewPlaylistKind {
-    #[default]
-    YouTube,
+    YouTube {
+        /// Songs to include in the new playlist, when opened from "Save to playlist".
+        video_ids: Vec<String>,
+    },
     /// Seeded with a specific set of local files — the Library's Local tab's "Save as
     /// playlist," for whichever folder was open when it was pressed.
     Local {
         track_paths: Vec<std::path::PathBuf>,
     },
+}
+
+impl Default for NewPlaylistKind {
+    fn default() -> Self {
+        Self::YouTube {
+            video_ids: Vec::new(),
+        }
+    }
 }
 
 /// The playlist rename modal's live fields.
@@ -6168,8 +6177,13 @@ impl App {
                 Event::ArtistPlaysCounted { id, highlight } => {
                     self.artist_plays = Some((id, highlight));
                 }
-                Event::PlaylistCreated { title } => {
-                    self.toast(&format!("Created “{title}”"));
+                Event::PlaylistCreated { title, video_count } => {
+                    let message = match video_count {
+                        0 => format!("Created “{title}”"),
+                        1 => format!("Created “{title}” with 1 song"),
+                        n => format!("Created “{title}” with {n} songs"),
+                    };
+                    self.toast(&message);
                     // The rail lists what the library holds, so it has to be asked again before
                     // the new playlist can appear in it.
                     self.library.playlists = crate::model::Paged::default();
@@ -6177,8 +6191,16 @@ impl App {
                     self.resync_local_playlists();
                     self.load_sidebar_playlists();
                 }
-                Event::PlaylistCreateFailed { error } => {
+                Event::PlaylistCreateFailed {
+                    title,
+                    video_ids,
+                    error,
+                } => {
                     tracing::warn!(%error, "could not create the playlist");
+                    if self.new_playlist.is_none() {
+                        self.new_playlist = Some(title);
+                        self.new_playlist_kind = NewPlaylistKind::YouTube { video_ids };
+                    }
                     self.toast_error(&failure_text("Could not create that playlist", &error));
                 }
                 Event::HomeLoaded {
@@ -7792,6 +7814,19 @@ impl App {
                 // Says the work started; the bulk event's verdict overwrites it.
                 self.toast(&format!("Saving {n} songs to {title}…"));
             }
+            RowAction::SaveToNewPlaylist { local, video_ids } => {
+                self.new_playlist = Some(String::new());
+                self.new_playlist_kind = if local {
+                    NewPlaylistKind::Local {
+                        track_paths: video_ids
+                            .into_iter()
+                            .map(std::path::PathBuf::from)
+                            .collect(),
+                    }
+                } else {
+                    NewPlaylistKind::YouTube { video_ids }
+                };
+            }
             RowAction::PageSaveAsNewPlaylist { title, video_ids } => {
                 // Same two-line handoff `save_as_playlist_row`'s button already does — this
                 // just reaches it from a folder card's right-click menu instead.
@@ -8237,12 +8272,14 @@ impl App {
     }
 
     /// Make a new playlist on your account and show it in the rail.
-    pub(crate) fn create_playlist(&mut self, title: String) {
+    pub(crate) fn create_playlist(&mut self, title: String, video_ids: Vec<String>) {
         if !self.signed_in() {
+            self.new_playlist = Some(title);
+            self.new_playlist_kind = NewPlaylistKind::YouTube { video_ids };
             self.toast_error("Sign in to make playlists");
             return;
         }
-        self.backend.create_playlist(title);
+        self.backend.create_playlist(title, video_ids);
     }
 
     /// A local playlist commits immediately — there is no server to wait on, so this doesn't
@@ -8256,13 +8293,30 @@ impl App {
             .push(crate::local_playlists::LocalPlaylist {
                 id: crate::local_playlists::new_id(),
                 title: title.clone(),
-                track_paths,
+                track_paths: track_paths.clone(),
             });
         if let Err(e) = crate::local_playlists::save(&self.local_playlists) {
             tracing::warn!(error = %format!("{e:#}"), "could not save local playlists");
+            self.local_playlists.pop();
+            self.new_playlist = Some(title);
+            self.new_playlist_kind = NewPlaylistKind::Local { track_paths };
+            self.toast_error(&failure_text(
+                "Could not save that playlist",
+                &format!("{e:#}"),
+            ));
+            return;
         }
         self.resync_local_playlists();
-        self.toast(&format!("Created “{title}”"));
+        let message = match self
+            .local_playlists
+            .last()
+            .map_or(0, |p| p.track_paths.len())
+        {
+            0 => format!("Created “{title}”"),
+            1 => format!("Created “{title}” with 1 song"),
+            n => format!("Created “{title}” with {n} songs"),
+        };
+        self.toast(&message);
     }
 
     pub(crate) fn is_local_playlist(&self, id: &str) -> bool {
@@ -8495,6 +8549,22 @@ impl App {
                 playlist_id,
                 title,
                 video_ids: tracks.into_iter().map(|t| t.video_id).collect(),
+            },
+            PageThen::SaveToNewPlaylist { local } => RowAction::SaveToNewPlaylist {
+                local,
+                video_ids: tracks
+                    .into_iter()
+                    .map(|t| {
+                        if local {
+                            t.local_path
+                                .as_ref()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or(t.video_id)
+                        } else {
+                            t.video_id
+                        }
+                    })
+                    .collect(),
             },
         };
         self.row_action(action);
@@ -9504,6 +9574,7 @@ impl eframe::App for App {
         }
 
         // The playlist management modals, over everything and on every route.
+        ui::sidebar::new_playlist_popup(self, ui);
         ui::playlist::modals(self, ui);
         ui::help::modal(self, ui);
         ui::home_order::modal(self, ui);

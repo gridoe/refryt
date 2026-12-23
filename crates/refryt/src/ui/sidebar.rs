@@ -138,7 +138,6 @@ fn playlists(app: &mut App, ui: &mut egui::Ui, rail: bool, card: egui::Rect) {
         });
     }
     ui.add_space(4.0);
-    new_playlist_popup(app, ui);
     rail_list(app, ui, rail, card);
 }
 
@@ -146,7 +145,7 @@ fn playlists(app: &mut App, ui: &mut egui::Ui, rail: bool, card: egui::Rect) {
 fn toggle_new_playlist(app: &mut App) {
     let open = app.new_playlist.is_some();
     app.new_playlist = if open { None } else { Some(String::new()) };
-    app.new_playlist_kind = crate::app::NewPlaylistKind::YouTube;
+    app.new_playlist_kind = crate::app::NewPlaylistKind::default();
 }
 
 /// The modal the **+** opens: the app dims behind a centered card — name field, Create,
@@ -157,7 +156,7 @@ fn toggle_new_playlist(app: &mut App) {
 /// layer on pointer interaction, so a dim layer moved above the window the moment the
 /// pointer crossed it, dimming the card along with everything else. In one layer the paint
 /// order is the code order, and the modal stays modal.
-fn new_playlist_popup(app: &mut App, ui: &mut egui::Ui) {
+pub(crate) fn new_playlist_popup(app: &mut App, ui: &mut egui::Ui) {
     let Some(mut name) = app.new_playlist.clone() else {
         return;
     };
@@ -254,7 +253,9 @@ fn new_playlist_popup(app: &mut App, ui: &mut egui::Ui) {
                 if create && !name.trim().is_empty() {
                     let title = name.trim().to_owned();
                     match std::mem::take(&mut app.new_playlist_kind) {
-                        crate::app::NewPlaylistKind::YouTube => app.create_playlist(title),
+                        crate::app::NewPlaylistKind::YouTube { video_ids } => {
+                            app.create_playlist(title, video_ids)
+                        }
                         crate::app::NewPlaylistKind::Local { track_paths } => {
                             app.create_local_playlist(title, track_paths)
                         }

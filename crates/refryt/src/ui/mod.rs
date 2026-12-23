@@ -445,6 +445,12 @@ pub(crate) enum RowAction {
         playlist_id: String,
         video_id: String,
     },
+    /// Open the new-playlist modal seeded with one or more songs (YouTube video ids, or file
+    /// paths when `local` is true).
+    SaveToNewPlaylist {
+        local: bool,
+        video_ids: Vec<String>,
+    },
     /// A page header's ••• menu acting on the whole loaded list: shuffle the page, queue it
     /// all, or save it all somewhere. Vecs, not slices — the choice crosses the borrow of the
     /// list it came from, same as every other `RowAction`.
@@ -515,6 +521,7 @@ pub(crate) enum PageThen {
     Queue,
     DownloadAll,
     SaveToPlaylist { playlist_id: String, title: String },
+    SaveToNewPlaylist { local: bool },
 }
 
 /// What a list did this frame.

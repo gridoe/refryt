@@ -299,8 +299,11 @@ pub enum Event {
     },
     PlaylistCreated {
         title: String,
+        video_count: usize,
     },
     PlaylistCreateFailed {
+        title: String,
+        video_ids: Vec<String>,
         error: String,
     },
     HomeLoaded {
@@ -1987,13 +1990,16 @@ impl Backend {
         });
     }
 
-    /// Create a playlist on the account, then reload the rail so it appears.
-    pub fn create_playlist(&self, title: String) {
+    /// Create a playlist on the account, optionally seeded with songs, then reload the rail.
+    pub fn create_playlist(&self, title: String, video_ids: Vec<String>) {
         let (api, tx, ctx) = (Arc::clone(&self.api), self.tx.clone(), self.ctx.clone());
         self.rt.spawn(async move {
-            let event = match api.create_playlist(&title).await {
-                Ok(()) => Event::PlaylistCreated { title },
+            let video_count = video_ids.len();
+            let event = match api.create_playlist(&title, &video_ids).await {
+                Ok(()) => Event::PlaylistCreated { title, video_count },
                 Err(e) => Event::PlaylistCreateFailed {
+                    title,
+                    video_ids,
                     error: format!("{e:#}"),
                 },
             };
