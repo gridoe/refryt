@@ -4738,18 +4738,15 @@ impl App {
             .fetch_liked(self.account_epoch, self.liked_full_scan);
     }
 
-    /// Write the liked index out when it has changed. Serialising a few thousand tracks is a
-    /// handful of milliseconds, and this only runs after a scan completes or a rating changed —
-    /// not per frame.
+    /// Hand the liked index to its writer when it has changed, after a scan completes or a
+    /// rating does.
     fn save_liked_if_dirty(&mut self) {
         if !self.liked_dirty || self.liked.is_empty() {
             return;
         }
         self.liked_dirty = false;
         self.last_liked_save = Instant::now();
-        if let Err(e) = crate::liked::save(&self.liked) {
-            tracing::warn!(error = %format!("{e:#}"), "could not save the liked index");
-        }
+        crate::liked::save(&self.liked);
     }
 
     /// The signed-in library, once per session. Signed out, the page shows a prompt instead.
@@ -9517,6 +9514,10 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let done = self.listening.finish();
         self.log_play(done);
+        self.save_liked_if_dirty();
+        if !crate::liked::flush(crate::liked::FLUSH_WAIT) {
+            tracing::warn!("quit before the liked index was saved");
+        }
         self.backend
             .close_song_cache(self.settings.cache_songs && !self.settings.cache_clear_on_close);
         // Tell the network and any phone casting here that this is going, while the runtime

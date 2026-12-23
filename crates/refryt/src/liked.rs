@@ -10,7 +10,9 @@
 //! before the scan even starts.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -29,7 +31,9 @@ pub const MAX_AGE: Duration = Duration::from_secs(6 * 60 * 60);
 /// page and `reconcile_state` need.
 #[derive(Default)]
 pub struct Index {
-    tracks: Vec<Track>,
+    /// Shared with the writer while a save is being encoded, so saving costs the UI thread no
+    /// copy; a change made just then copies the list, and the writer keeps what it had.
+    tracks: Arc<Vec<Track>>,
     by_video: HashMap<String, usize>,
     /// Artist id -> indices into `tracks`. A track credited to several artists is indexed under
     /// each, so an artist page finds it whichever name leads the credit.
@@ -89,12 +93,12 @@ impl Index {
             }
         }
         order.extend(
-            self.tracks
+            Arc::make_mut(&mut self.tracks)
                 .drain(..)
                 .filter(|t| !seen.contains(&t.video_id)),
         );
         *self = Index {
-            tracks: order,
+            tracks: Arc::new(order),
             scanned_at,
             ..Index::default()
         };
@@ -107,7 +111,7 @@ impl Index {
         let mut index = Index::default();
         for track in fresh {
             match index.by_video.get(&track.video_id).copied() {
-                Some(i) => index.tracks[i] = track,
+                Some(i) => Arc::make_mut(&mut index.tracks)[i] = track,
                 None => index.push(track),
             }
         }
@@ -119,10 +123,10 @@ impl Index {
     /// like, so it lands at the front of the served order; an existing entry updates in place.
     pub fn set_liked(&mut self, track: Track) {
         if let Some(i) = self.by_video.get(&track.video_id).copied() {
-            self.tracks[i] = track;
+            Arc::make_mut(&mut self.tracks)[i] = track;
             return;
         }
-        self.tracks.insert(0, track);
+        Arc::make_mut(&mut self.tracks).insert(0, track);
         self.rebuild_maps();
     }
 
@@ -132,7 +136,7 @@ impl Index {
         let Some(i) = self.by_video.get(video_id).copied() else {
             return;
         };
-        self.tracks.remove(i);
+        Arc::make_mut(&mut self.tracks).remove(i);
         self.rebuild_maps();
     }
 
@@ -144,7 +148,7 @@ impl Index {
             }
         }
         self.by_video.insert(track.video_id.clone(), i);
-        self.tracks.push(track);
+        Arc::make_mut(&mut self.tracks).push(track);
     }
 
     fn rebuild_maps(&mut self) {
@@ -184,9 +188,15 @@ struct Store {
 /// The cached index, or an empty one when there is no cache (or it cannot be read: a corrupt
 /// cache is simply no cache, and the next scan rebuilds it).
 pub fn load() -> Index {
+    // Not from under a save still on its way.
+    flush(FLUSH_WAIT);
     let Ok(path) = path() else {
         return Index::default();
     };
+    load_from(&path)
+}
+
+fn load_from(path: &Path) -> Index {
     let Ok(bytes) = std::fs::read(path) else {
         return Index::default();
     };
@@ -206,31 +216,161 @@ pub fn load() -> Index {
     index
 }
 
-pub fn save(index: &Index) -> Result<()> {
-    let path = path()?;
+/// How long quitting waits for the last save.
+pub const FLUSH_WAIT: Duration = Duration::from_secs(5);
+
+static WRITER: LazyLock<Writer> = LazyLock::new(Writer::start);
+
+/// Save the index on the writer thread. A save not yet begun is replaced by a newer one.
+pub fn save(index: &Index) {
+    match path() {
+        Ok(path) => WRITER.save(path, index),
+        Err(e) => tracing::warn!(error = %format!("{e:#}"), "could not save the liked index"),
+    }
+}
+
+/// Wait for saves asked for so far to reach the disk. False when `limit` passed first.
+pub fn flush(limit: Duration) -> bool {
+    WRITER.flush(limit)
+}
+
+/// Drop the cache — account data, so sign-out removes it rather than leaving one account's
+/// likes on disk for the next. Done before this returns, and no save asked for earlier can
+/// bring it back.
+pub fn remove() {
+    if let Ok(path) = path() {
+        WRITER.remove(&path);
+    }
+}
+
+fn encode(path: &Path, store: &Store) -> Result<Vec<u8>> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("could not create {}", parent.display()))?;
     }
-    let store = Store {
-        version: 1,
-        scanned_at: index.scanned_at,
-        tracks: index
-            .tracks
-            .iter()
-            .map(PersistedTrack::from_track)
-            .collect(),
-    };
-    let bytes = serde_json::to_vec(&store).context("could not encode the liked index")?;
-    crate::persist::write_json_atomic(&path, &bytes)
-        .with_context(|| format!("could not write {}", path.display()))
+    serde_json::to_vec(store).context("could not encode the liked index")
 }
 
-/// Drop the cache — account data, so sign-out removes it rather than leaving one account's
-/// likes on disk for the next.
-pub fn remove() {
-    if let Ok(path) = path() {
+/// What one save writes.
+struct Snapshot {
+    path: PathBuf,
+    tracks: Arc<Vec<Track>>,
+    scanned_at: Option<u64>,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct Queue {
+    next: Option<Snapshot>,
+    writing: bool,
+}
+
+#[derive(Default)]
+struct Shared {
+    queue: Mutex<Queue>,
+    changed: Condvar,
+    /// Bumped by a removal: a save from before it is not to be written.
+    generation: AtomicU64,
+    /// Held while the file is replaced or removed.
+    disk: Mutex<()>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct Writer(Arc<Shared>);
+
+impl Writer {
+    fn start() -> Writer {
+        let shared = Arc::new(Shared::default());
+        let thread = shared.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("liked-writer".into())
+            .spawn(move || thread.run())
+        {
+            tracing::warn!(error = %e, "could not start the liked index writer");
+        }
+        Writer(shared)
+    }
+
+    fn save(&self, path: PathBuf, index: &Index) {
+        let snapshot = Snapshot {
+            path,
+            tracks: index.tracks.clone(),
+            scanned_at: index.scanned_at,
+            generation: self.0.generation.load(Ordering::SeqCst),
+        };
+        lock(&self.0.queue).next = Some(snapshot);
+        self.0.changed.notify_all();
+    }
+
+    fn flush(&self, limit: Duration) -> bool {
+        let queue = lock(&self.0.queue);
+        let (queue, _) = self
+            .0
+            .changed
+            .wait_timeout_while(queue, limit, |q| q.next.is_some() || q.writing)
+            .unwrap_or_else(PoisonError::into_inner);
+        queue.next.is_none() && !queue.writing
+    }
+
+    fn remove(&self, path: &Path) {
+        self.0.generation.fetch_add(1, Ordering::SeqCst);
+        lock(&self.0.queue).next = None;
+        self.0.changed.notify_all();
+        let _disk = lock(&self.0.disk);
         let _ = std::fs::remove_file(path);
+    }
+}
+
+impl Shared {
+    fn run(&self) {
+        loop {
+            let snapshot = {
+                let mut queue = lock(&self.queue);
+                loop {
+                    if let Some(snapshot) = queue.next.take() {
+                        queue.writing = true;
+                        break snapshot;
+                    }
+                    queue = self
+                        .changed
+                        .wait(queue)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            self.write(snapshot);
+            lock(&self.queue).writing = false;
+            self.changed.notify_all();
+        }
+    }
+
+    fn write(&self, snapshot: Snapshot) {
+        let Snapshot {
+            path,
+            tracks,
+            scanned_at,
+            generation,
+        } = snapshot;
+        let store = Store {
+            version: 1,
+            scanned_at,
+            tracks: tracks.iter().map(PersistedTrack::from_track).collect(),
+        };
+        // Let go of the list before the slow part, so a change made meanwhile needn't copy it.
+        drop(tracks);
+        let written = encode(&path, &store).and_then(|bytes| {
+            let _disk = lock(&self.disk);
+            if self.generation.load(Ordering::SeqCst) != generation {
+                return Ok(());
+            }
+            crate::persist::write_json_atomic(&path, &bytes)
+                .with_context(|| format!("could not write {}", path.display()))
+        });
+        if let Err(e) = written {
+            tracing::warn!(error = %format!("{e:#}"), "could not save the liked index");
+        }
     }
 }
 
@@ -324,5 +464,48 @@ mod tests {
         index.set_unliked("a");
         assert_eq!(index.like_of("a"), None);
         assert_eq!(index.count_for_artist("UCx"), 0);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("refryt-liked-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("liked.json")
+    }
+
+    fn ids(index: &Index) -> Vec<&str> {
+        index.tracks.iter().map(|t| t.video_id.as_str()).collect()
+    }
+
+    #[test]
+    fn the_newest_save_is_what_lands() {
+        let path = scratch("order");
+        let writer = Writer::start();
+        let mut index = Index::default();
+        for id in ["a", "b", "c"] {
+            index.set_liked(track(id, &[]));
+            writer.save(path.clone(), &index);
+        }
+        // Changed after the last save was asked for: not part of it.
+        index.set_liked(track("d", &[]));
+        assert!(writer.flush(FLUSH_WAIT));
+        assert_eq!(ids(&load_from(&path)), ["c", "b", "a"]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_save_cannot_bring_back_a_removed_index() {
+        let path = scratch("remove");
+        let writer = Writer::start();
+        let mut index = Index::default();
+        for i in 0..2000 {
+            index.push(track(&i.to_string(), &[]));
+        }
+        for _ in 0..20 {
+            writer.save(path.clone(), &index);
+            writer.remove(&path);
+            assert!(writer.flush(FLUSH_WAIT));
+            assert!(!path.exists());
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
