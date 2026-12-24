@@ -4879,7 +4879,7 @@ dependencies = [
 
 [[package]]
 name = "refryt"
-version = "0.3.6"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4936,7 +4936,7 @@ dependencies = [
 
 [[package]]
 name = "refryt-resolve"
-version = "0.3.6"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
