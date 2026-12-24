@@ -340,7 +340,8 @@ pub struct Settings {
     pub scroll_fades: bool,
     /// macOS: the top bar runs across the whole window, above the sidebar, with Back, Forward and
     /// the search right beside the traffic lights. Off, the lights sit inside the sidebar card and
-    /// the bar starts after it. On by default; other platforms ignore it.
+    /// the bar starts after it, as it does in fullscreen either way. On by default; other
+    /// platforms ignore it.
     pub compact_top_bar: bool,
     /// Minimal overlay scrollbars on scrollable panels. On by default.
     pub scrollbars: bool,
