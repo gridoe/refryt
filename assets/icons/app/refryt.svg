@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <!-- The app logo. scripts/make-icons.py renders the 48 px and larger icons from this. -->
+  <!-- The app logo. scripts/make-icons.py renders every icon size from this. -->
   <defs>
     <linearGradient id="gear" x1="70" y1="70" x2="442" y2="442" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#6cc3dc"/><stop offset=".5" stop-color="#7b98e6"/><stop offset="1" stop-color="#6b46cf"/>
