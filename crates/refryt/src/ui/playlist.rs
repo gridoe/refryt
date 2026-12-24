@@ -167,50 +167,55 @@ fn suggestions(app: &mut App, ui: &mut egui::Ui) {
         } = app;
         let add_to = playlist.as_ref().map(|p| p.id.as_str());
         let tracks = &shelf.tracks;
-        crate::ui::spec_rows(
-            ui,
-            palette,
-            images,
-            backend,
-            stats,
-            liked,
-            tracks.len(),
-            |i| {
-                let t = &tracks[i];
-                crate::ui::RowSpec {
-                    number: None,
-                    rank: None,
-                    trend: crate::model::ChartTrend::Unknown,
-                    title: &t.title,
-                    album_id: t.album_id.as_deref(),
-                    subtitle: crate::ui::track_subtitle(t),
-                    duration: t.duration,
-                    plays: None,
-                    explicit: t.explicit,
-                    active: crate::ui::is_active(now, &t.video_id),
-                    playing: crate::ui::is_active(now, &t.video_id) && !now.paused,
-                    badge: None,
-                    shape: widgets::ArtShape::Square,
-                    hide_art: false,
-                    tight: false,
-                    thumbnail: t.thumbnail.as_ref(),
-                    menu: Some(widgets::RowMenu {
-                        track: t,
-                        playlist_id: None,
-                        playlists: &library.playlists.items,
-                        signed_in,
-                        queue_index: None,
-                    }),
-                    // The + takes the thumbs' place: this is a list of songs to add, not to rate.
-                    show_rating: false,
-                    quiet_like: false,
-                    like: t.like,
-                    add_to,
-                    compact: false,
-                    movable: true,
-                }
-            },
-        )
+        // Its own ids: the playlist's rows above are numbered from 0 too, and a link in one
+        // would answer for the link in the other.
+        ui.push_id("suggestions", |ui| {
+            crate::ui::spec_rows(
+                ui,
+                palette,
+                images,
+                backend,
+                stats,
+                liked,
+                tracks.len(),
+                |i| {
+                    let t = &tracks[i];
+                    crate::ui::RowSpec {
+                        number: None,
+                        rank: None,
+                        trend: crate::model::ChartTrend::Unknown,
+                        title: &t.title,
+                        album_id: t.album_id.as_deref(),
+                        subtitle: crate::ui::track_subtitle(t),
+                        duration: t.duration,
+                        plays: None,
+                        explicit: t.explicit,
+                        active: crate::ui::is_active(now, &t.video_id),
+                        playing: crate::ui::is_active(now, &t.video_id) && !now.paused,
+                        badge: None,
+                        shape: widgets::ArtShape::Square,
+                        hide_art: false,
+                        tight: false,
+                        thumbnail: t.thumbnail.as_ref(),
+                        menu: Some(widgets::RowMenu {
+                            track: t,
+                            playlist_id: None,
+                            playlists: &library.playlists.items,
+                            signed_in,
+                            queue_index: None,
+                        }),
+                        // The + takes the thumbs' place: this is a list of songs to add, not to rate.
+                        show_rating: false,
+                        quiet_like: false,
+                        like: t.like,
+                        add_to,
+                        compact: false,
+                        movable: true,
+                    }
+                },
+            )
+        })
+        .inner
     };
     if refresh {
         app.refresh_playlist_suggestions();
