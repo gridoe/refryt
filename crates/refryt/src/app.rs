@@ -506,6 +506,41 @@ fn order_by_saved(items: &mut [crate::model::PlaylistRef], order: &[String]) {
     items.sort_by_key(|p| rank.get(p.id.as_str()).copied().unwrap_or(usize::MAX));
 }
 
+/// How long a playlist made here is put back into a library list that lacks it. YouTube takes
+/// about three seconds to list one; past this, a list without it means it was deleted elsewhere.
+const CREATED_KEPT: Duration = Duration::from_secs(60);
+
+/// A playlist made in this session, until the library is sure to list it.
+struct CreatedPlaylist {
+    playlist: crate::model::PlaylistRef,
+    at: Instant,
+    /// The account it was made on; see `App::account_epoch`.
+    epoch: u64,
+}
+
+/// Which of `created` still need a place in the rail: the ones the list lacks, and the ones it
+/// has but the saved order does not know, which would otherwise be last. The list's own copy is
+/// the fuller one when there is one. Nothing before the account's playlists have loaded.
+fn created_to_show(
+    items: &[crate::model::PlaylistRef],
+    order: &[String],
+    created: &[CreatedPlaylist],
+) -> Vec<crate::model::PlaylistRef> {
+    if !items
+        .iter()
+        .any(|p| p.source == crate::model::PlaylistSource::YouTube)
+    {
+        return Vec::new();
+    }
+    created
+        .iter()
+        .filter_map(|c| match items.iter().find(|p| p.id == c.playlist.id) {
+            Some(listed) => (!order.contains(&listed.id)).then(|| listed.clone()),
+            None => Some(c.playlist.clone()),
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub(crate) enum RepeatMode {
     /// Play the queue once and stop.
@@ -2059,6 +2094,8 @@ pub struct App {
     pub(crate) album_cache: std::collections::HashMap<String, crate::model::Album>,
     /// Which library section the Library page shows.
     pub(crate) rail_filter: RailFilter,
+    /// Playlists made a moment ago, which the library may not list yet.
+    created_playlists: Vec<CreatedPlaylist>,
     /// What is typed into the New playlist dialog, while it is open.
     pub(crate) new_playlist: Option<crate::model::NewPlaylist>,
     /// What that dialog commits to once confirmed — a real YouTube playlist by default, or
@@ -2636,6 +2673,7 @@ impl App {
             rail_filter: RailFilter::default(),
             new_playlist: None,
             new_playlist_kind: NewPlaylistKind::default(),
+            created_playlists: Vec::new(),
             explore: None,
             explore_loading: false,
             explore_error: None,
@@ -6428,6 +6466,7 @@ impl App {
                     self.library_loaded = true;
                     self.resync_local_playlists();
                     self.apply_playlist_order();
+                    self.show_created_playlists();
                     // The restored track is the one copy that never went through
                     // `Resolving`/`Playing`, so `reconcile_state` has not run on it — a liked
                     // song restored at launch showed an unrated thumb in the bar until the
@@ -6532,6 +6571,7 @@ impl App {
                         );
                         self.resync_local_playlists();
                         self.apply_playlist_order();
+                        self.show_created_playlists();
                     }
                 }
                 Event::SidebarPlaylists { .. } => {}
@@ -6700,18 +6740,31 @@ impl App {
                             CreditsState::Failed(failure_text("Could not load credits", &error));
                     }
                 }
-                Event::PlaylistCreated { title, video_count } => {
+                Event::PlaylistCreated {
+                    title,
+                    video_count,
+                    playlist,
+                } => {
                     let message = match video_count {
                         0 => format!("Created “{title}”"),
                         1 => format!("Created “{title}” with 1 song"),
                         n => format!("Created “{title}” with {n} songs"),
                     };
                     self.toast(&message);
-                    // The rail lists what the library holds, so it has to be asked again before
-                    // the new playlist can appear in it.
-                    self.library.playlists = crate::model::Paged::default();
-                    self.library_loaded = false;
-                    self.resync_local_playlists();
+                    if let Some(playlist) = playlist {
+                        // From the reply, not by asking for the library again: YouTube leaves a
+                        // new playlist out of that for a few seconds.
+                        self.created_playlists.push(CreatedPlaylist {
+                            playlist,
+                            at: Instant::now(),
+                            epoch: self.account_epoch,
+                        });
+                        self.show_created_playlists();
+                    } else {
+                        self.library.playlists = crate::model::Paged::default();
+                        self.library_loaded = false;
+                        self.resync_local_playlists();
+                    }
                     self.load_sidebar_playlists();
                 }
                 Event::PlaylistCreateFailed {
@@ -8500,6 +8553,22 @@ impl App {
         self.save_playlist_order();
     }
 
+    /// Put the playlists just made at the top of the rail, whether or not the list last read has
+    /// them yet. Nothing to do before a list is there: writing the rail's order from an empty one
+    /// would forget the order it had.
+    fn show_created_playlists(&mut self) {
+        let epoch = self.account_epoch;
+        self.created_playlists
+            .retain(|c| c.epoch == epoch && c.at.elapsed() < CREATED_KEPT);
+        for playlist in created_to_show(
+            &self.library.playlists.items,
+            &self.settings.playlist_order,
+            &self.created_playlists,
+        ) {
+            self.splice_rail_playlist(playlist, true);
+        }
+    }
+
     /// Apply the saved rail order: named playlists keep the order the user dragged them into;
     /// anything new stays after them in YouTube's own order (a stable sort by rank). Ids the
     /// saved list does not know about rank last, so a new playlist appears at the end.
@@ -9073,6 +9142,7 @@ impl App {
     fn drop_playlist(&mut self, id: &str) {
         self.playlist_changed(id);
         self.library.playlists.items.retain(|p| p.id != id);
+        self.created_playlists.retain(|c| c.playlist.id != id);
         self.settings.playlist_order.retain(|pid| pid != id);
         if let Err(e) = crate::settings::save(&self.settings) {
             tracing::warn!(error = %format!("{e:#}"), "could not save the playlist order");
@@ -11190,6 +11260,28 @@ mod tests {
             editable: false,
             source: crate::model::PlaylistSource::YouTube,
         }
+    }
+
+    /// A playlist just made shows although the list read back lacks it, and is not left at the
+    /// end once the list has it; before any list has loaded there is nowhere to put it.
+    #[test]
+    fn a_playlist_just_made_shows_before_the_library_lists_it() {
+        let ids = |v: Vec<crate::model::PlaylistRef>| -> Vec<String> {
+            v.into_iter().map(|p| p.id).collect()
+        };
+        let created = [CreatedPlaylist {
+            playlist: pref("new"),
+            at: Instant::now(),
+            epoch: 0,
+        }];
+        let order = ["a".to_owned(), "b".to_owned()];
+        let without = [pref("a"), pref("b")];
+        let with = [pref("a"), pref("b"), pref("new")];
+        assert_eq!(ids(created_to_show(&without, &order, &created)), ["new"]);
+        assert_eq!(ids(created_to_show(&with, &order, &created)), ["new"]);
+        let placed = ["new".to_owned(), "a".to_owned(), "b".to_owned()];
+        assert!(created_to_show(&with, &placed, &created).is_empty());
+        assert!(created_to_show(&[], &order, &created).is_empty());
     }
 
     /// The saved rail order sorts known ids and leaves unknown ones in place at the end; an

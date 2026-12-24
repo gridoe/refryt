@@ -1712,6 +1712,35 @@ pub enum EditReply {
     Refused(String),
 }
 
+/// The playlist a `playlist/create` reply describes: the card YouTube Music's own page adds to
+/// its library, or just the id when the card is missing or unreadable.
+pub fn parse_created_playlist(root: &Value, title: &str) -> Option<PlaylistRef> {
+    let card = root
+        .get("actions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find_map(|a| a.pointer("/handlePlaylistCreationCommand/createdPlaylist"))
+        .and_then(parse_card);
+    if let Some(Entry::Playlist(p)) = card {
+        return Some(PlaylistRef {
+            editable: true,
+            ..p
+        });
+    }
+    let id = root.get("playlistId").and_then(Value::as_str)?;
+    Some(PlaylistRef {
+        id: format!("VL{id}"),
+        title: title.to_owned(),
+        author: String::new(),
+        author_id: None,
+        track_count: None,
+        thumbnail: None,
+        editable: true,
+        source: crate::model::PlaylistSource::YouTube,
+    })
+}
+
 pub fn parse_edit_reply(root: &Value) -> EditReply {
     if root.get("status").and_then(Value::as_str) != Some("STATUS_FAILED") {
         return EditReply::Done;
@@ -5642,6 +5671,32 @@ mod tests {
         let parsed = parse_playlist(&anonymous).expect("the page should parse");
         assert_eq!(parsed.author, None, "no facepile, no author");
         assert_eq!(parsed.author_id, None, "no facepile, no link");
+    }
+
+    /// A created playlist is read from the card in the reply, always as the user's own; without
+    /// a card the id alone still makes a row.
+    #[test]
+    fn a_created_playlist_is_read_from_the_reply() {
+        let reply = serde_json::json!({"playlistId": "PLx", "actions": [
+        {"browseEndpoint": {"browseId": "VLPLx"}},
+        {"handlePlaylistCreationCommand": {"createdPlaylist": {"musicTwoRowItemRenderer": {
+            "title": {"runs": [{"text": "Mine"}]},
+            "subtitle": {"runs": [{"text": "Me"}, {"text": " • "}, {"text": "1 track"}]},
+            "navigationEndpoint": {"browseEndpoint": {
+                "browseId": "VLPLx",
+                "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig":
+                    {"pageType": "MUSIC_PAGE_TYPE_PLAYLIST"}}}}
+        }}}}]});
+        let made = parse_created_playlist(&reply, "typed").unwrap();
+        assert_eq!((made.id.as_str(), made.title.as_str()), ("VLPLx", "Mine"));
+        assert_eq!(made.track_count.as_deref(), Some("1 track"));
+        assert!(made.editable);
+
+        let bare = parse_created_playlist(&serde_json::json!({"playlistId": "PLx"}), "typed");
+        let bare = bare.unwrap();
+        assert_eq!((bare.id.as_str(), bare.title.as_str()), ("VLPLx", "typed"));
+        assert!(bare.editable);
+        assert!(parse_created_playlist(&serde_json::json!({}), "typed").is_none());
     }
 
     /// A playlist's description arrives either as plain runs or wrapped in a description shelf;
