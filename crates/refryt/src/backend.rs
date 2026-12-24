@@ -313,6 +313,8 @@ pub enum Event {
     PlaylistCreated {
         title: String,
         video_count: usize,
+        /// The playlist itself, when the reply named it.
+        playlist: Option<crate::model::PlaylistRef>,
     },
     PlaylistCreateFailed {
         new: crate::model::NewPlaylist,
@@ -2046,9 +2048,10 @@ impl Backend {
         self.rt.spawn(async move {
             let video_count = video_ids.len();
             let event = match api.create_playlist(&new, &video_ids).await {
-                Ok(()) => Event::PlaylistCreated {
+                Ok(playlist) => Event::PlaylistCreated {
                     title: new.title,
                     video_count,
+                    playlist,
                 },
                 Err(e) => Event::PlaylistCreateFailed {
                     new,

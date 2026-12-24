@@ -1479,12 +1479,13 @@ impl Api {
         Ok(queue)
     }
 
-    /// Create a playlist. Signed in only.
+    /// Create a playlist, and return it as the library will list it, when the reply says.
+    /// Signed in only.
     pub async fn create_playlist(
         &self,
         new: &model::NewPlaylist,
         video_ids: &[String],
-    ) -> Result<()> {
+    ) -> Result<Option<model::PlaylistRef>> {
         let query = CreatePlaylistQuery {
             new: new.clone(),
             video_ids: video_ids.to_vec(),
@@ -1493,8 +1494,10 @@ impl Api {
             ClientRef::NoAuth(_) => anyhow::bail!("sign in to make playlists"),
             ClientRef::Browser(yt) => yt.json_query(query).await,
         };
-        json.map(|_| ())
-            .with_context(|| format!("could not create the playlist {}", new.title))
+        let json = json
+            .map(ytmapi_rs::json::Json::into_inner)
+            .with_context(|| format!("could not create the playlist {}", new.title))?;
+        Ok(innertube::parse_created_playlist(&json, &new.title))
     }
 
     /// Fetch a song's credits dialog (`MPTC<videoId>`). Works signed out.
