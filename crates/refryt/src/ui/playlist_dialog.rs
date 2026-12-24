@@ -4,9 +4,9 @@
 
 use egui::{Color32, CornerRadius, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 
-use crate::app::{App, NewPlaylistKind};
+use crate::app::{App, CoverChange, NewPlaylistKind};
 use crate::icons::Icon;
-use crate::model::PlaylistPrivacy;
+use crate::model::{CoverEdit, PlaylistPrivacy};
 use crate::theme::{self, Palette};
 use crate::widgets::{self, Hint as _};
 
@@ -29,6 +29,30 @@ enum Answer {
     Confirm,
     Dismiss,
 }
+
+/// The cover beside the fields.
+struct Cover<'a> {
+    /// `None` while the picture is on its way.
+    texture: Option<egui::TextureHandle>,
+    edit: CoverEdit,
+    /// Something other than the playlist's present cover is waiting to be saved.
+    changed: bool,
+    /// Whose playlist it is.
+    channel: &'a str,
+    asked: &'a mut Option<CoverAsk>,
+}
+
+/// What was asked of the cover this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoverAsk {
+    Choose,
+    Remove,
+    Undo,
+    Verify,
+}
+
+/// Where YouTube verifies a channel's phone number.
+const VERIFY_URL: &str = "https://www.youtube.com/verify";
 
 /// What a dialog edits. `None` leaves that part out of the card.
 struct Fields<'a> {
@@ -76,19 +100,29 @@ pub(crate) fn edit_playlist(app: &mut App, ui: &mut Ui) {
         return;
     };
     let local = editor.is_local;
+    let mut asked = None;
     let cover = if local {
         None
     } else {
-        Some(
-            crate::ui::art_texture(
-                &mut app.images,
-                &app.backend,
-                ui.ctx(),
-                editor.art.as_ref(),
-                COVER,
-            )
-            .cloned(),
-        )
+        Some(Cover {
+            texture: match &editor.cover {
+                CoverChange::Keep => crate::ui::art_texture(
+                    &mut app.images,
+                    &app.backend,
+                    ui.ctx(),
+                    editor.art.as_ref(),
+                    COVER,
+                )
+                .cloned(),
+                CoverChange::Use { preview, .. } => Some(preview.clone()),
+                // What YouTube will make of the songs is only known once it has.
+                CoverChange::Remove => None,
+            },
+            edit: editor.cover_edit,
+            changed: !matches!(editor.cover, CoverChange::Keep),
+            channel: &editor.channel,
+            asked: &mut asked,
+        })
     };
     let answer = dialog(
         ui,
@@ -102,8 +136,17 @@ pub(crate) fn edit_playlist(app: &mut App, ui: &mut Ui) {
         },
         cover,
     );
+    match asked {
+        Some(CoverAsk::Remove) => editor.cover = CoverChange::Remove,
+        Some(CoverAsk::Undo) => editor.cover = CoverChange::Keep,
+        Some(CoverAsk::Verify) => crate::open_url(VERIFY_URL),
+        Some(CoverAsk::Choose) | None => {}
+    }
     if answer != Some(Answer::Dismiss) {
         app.playlist_edit = Some(editor);
+    }
+    if asked == Some(CoverAsk::Choose) {
+        app.pick_playlist_cover();
     }
     if answer == Some(Answer::Confirm) {
         app.save_playlist_editor();
@@ -111,14 +154,14 @@ pub(crate) fn edit_playlist(app: &mut App, ui: &mut Ui) {
 }
 
 /// Draw the card over the dimmed window. `cover` is the playlist's picture, for a dialog that has
-/// one to show: `Some(None)` keeps its place while the picture is on its way.
+/// one to show.
 fn dialog(
     ui: &mut Ui,
     palette: &Palette,
     heading: &str,
     confirm: &str,
     fields: Fields<'_>,
-    cover: Option<Option<egui::TextureHandle>>,
+    cover: Option<Cover<'_>>,
 ) -> Option<Answer> {
     let screen = ui.ctx().input(|i| i.raw.screen_rect)?;
     let full_form = fields.description.is_some();
@@ -200,7 +243,7 @@ fn contents(
     heading: &str,
     confirm: &str,
     fields: Fields<'_>,
-    cover: Option<Option<egui::TextureHandle>>,
+    cover: Option<Cover<'_>>,
 ) -> Option<Answer> {
     let Fields {
         title,
@@ -235,9 +278,9 @@ fn contents(
     let top = head.bottom() + GAP;
     let mut left = area.left();
     let area_h = match cover {
-        Some(texture) => {
+        Some(cover) => {
             let slot = Rect::from_min_size(pos2(left, top), vec2(COVER, COVER));
-            paint_cover(ui, palette, slot, texture.as_ref());
+            show_cover(ui, palette, slot, cover);
             left = slot.right() + GAP;
             COVER - FIELD_H - FIELD_GAP
         }
@@ -374,6 +417,132 @@ fn field(
         ui.memory_mut(|m| m.request_focus(id));
     }
     response
+}
+
+/// The cover, and on one that can be changed, a hover that says so and what a click offers.
+fn show_cover(ui: &mut Ui, palette: &Palette, slot: Rect, cover: Cover<'_>) {
+    paint_cover(ui, palette, slot, cover.texture.as_ref());
+    if cover.edit == CoverEdit::No {
+        return;
+    }
+    let id = egui::Id::new("ytm-playlist-dialog-cover");
+    let response = ui.interact(slot, id, Sense::click());
+    let menu = id.with("menu");
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let shade = if egui::Popup::is_id_open(ui.ctx(), menu) {
+        1.0
+    } else {
+        widgets::lit(ui, &response)
+    };
+    if shade > 0.0 {
+        let radius = CornerRadius::same(theme::radii().small);
+        // Black and white whatever the theme: it lies on a picture.
+        ui.painter().rect_filled(
+            slot,
+            radius,
+            Color32::from_black_alpha((shade * 150.0) as u8),
+        );
+        let white = Color32::WHITE.gamma_multiply(shade);
+        let icon = Rect::from_center_size(slot.center() - vec2(0.0, 12.0), vec2(28.0, 28.0));
+        Icon::Pencil.image(white, 28.0).paint_at(ui, icon);
+        ui.painter().text(
+            slot.center() + vec2(0.0, 20.0),
+            egui::Align2::CENTER_CENTER,
+            "Change cover",
+            theme::semibold(13.0),
+            white,
+        );
+    }
+
+    if cover.edit == CoverEdit::NeedsPhone {
+        if verify_notice(ui, palette, menu, &response, cover.channel) {
+            *cover.asked = Some(CoverAsk::Verify);
+        }
+        return;
+    }
+    let mut rows = vec![(Icon::Pencil, "Choose a picture", CoverAsk::Choose)];
+    if cover.changed {
+        rows.push((Icon::X, "Undo", CoverAsk::Undo));
+    } else if cover.edit == CoverEdit::Custom {
+        rows.push((Icon::Trash2, "Remove picture", CoverAsk::Remove));
+    }
+    // With one thing to do there is no menu to open for it.
+    if let [(_, _, only)] = rows[..] {
+        if response.clicked() {
+            *cover.asked = Some(only);
+        }
+        return;
+    }
+    cover_popup(ui, palette, menu, &response, 184.0, |mui| {
+        for (icon, label, ask) in &rows {
+            if widgets::menu_item(mui, palette, *icon, label, None).clicked() {
+                *cover.asked = Some(*ask);
+                mui.close();
+            }
+        }
+    });
+}
+
+/// Why this channel's covers can't be changed yet, and the way to put that right. True when that
+/// was pressed.
+fn verify_notice(
+    ui: &Ui,
+    palette: &Palette,
+    id: egui::Id,
+    response: &egui::Response,
+    channel: &str,
+) -> bool {
+    let mut pressed = false;
+    let channel = channel.trim();
+    let which = if channel.is_empty() {
+        "this channel".to_owned()
+    } else {
+        format!("“{channel}”")
+    };
+    cover_popup(ui, palette, id, response, 260.0, |mui| {
+        egui::Frame::new()
+            .inner_margin(egui::Margin::same(8))
+            .show(mui, |mui| {
+                mui.label(
+                    egui::RichText::new(format!(
+                        "YouTube only lets a channel with a verified phone number change covers. \
+                         Verify {which}, then open the playlist again."
+                    ))
+                    .font(theme::regular(13.0))
+                    .color(palette.text),
+                );
+                mui.add_space(8.0);
+                if widgets::outline_button(mui, palette, "Verify on YouTube").clicked() {
+                    pressed = true;
+                    mui.close();
+                }
+            });
+    });
+    pressed
+}
+
+/// A popup under the cover, opened and closed by clicks on it.
+fn cover_popup(
+    ui: &Ui,
+    palette: &Palette,
+    id: egui::Id,
+    response: &egui::Response,
+    width: f32,
+    add: impl FnOnce(&mut Ui),
+) {
+    egui::Popup::from_response(response)
+        .id(id)
+        .kind(egui::PopupKind::Menu)
+        .frame(widgets::menu_frame(ui, palette))
+        .layout(egui::Layout::top_down(egui::Align::Min))
+        .align(egui::RectAlign::BOTTOM_START)
+        .width(width)
+        .gap(4.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .open_memory(response.clicked().then_some(egui::SetOpenCommand::Toggle))
+        .show(add);
 }
 
 fn paint_cover(ui: &Ui, palette: &Palette, slot: Rect, texture: Option<&egui::TextureHandle>) {

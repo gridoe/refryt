@@ -66,6 +66,7 @@ pub mod persist;
 pub mod play_log;
 pub mod playback;
 pub mod player;
+pub mod playlist_cover;
 pub mod queue;
 pub mod search_history;
 pub mod settings;

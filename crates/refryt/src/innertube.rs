@@ -1591,6 +1591,7 @@ pub struct PlaylistPage {
     /// `musicEditablePlaylistDetailHeaderRenderer` around the responsive header; its presence
     /// is the ownership signal — no id lists, no label matching.
     pub editable: bool,
+    pub cover_edit: crate::model::CoverEdit,
     /// The playlist's visibility when the editable header or subtitle names it.
     pub privacy: Option<crate::model::PlaylistPrivacy>,
     /// The header's own bookmark toggle, if it carried one. Scoped to the header subtree:
@@ -1629,6 +1630,36 @@ fn playlist_privacy(root: &Value, subtitle: &str) -> Option<crate::model::Playli
     subtitle
         .split('•')
         .find_map(crate::model::PlaylistPrivacy::parse)
+}
+
+/// What the header's "Edit thumbnail" button would do: open the picture editor, offer that and
+/// taking the picture off, or ask for the channel's phone number to be verified.
+fn playlist_cover_edit(root: &Value) -> crate::model::CoverEdit {
+    use crate::model::CoverEdit;
+    let Some(button) = find_key(root, "thumbnailEditButton") else {
+        return CoverEdit::No;
+    };
+    if find_key(button, "deletedCustomThumbnail").is_some() {
+        CoverEdit::Custom
+    } else if find_key(button, "imageEditorRenderer").is_some() {
+        CoverEdit::Automatic
+    } else if button
+        .pointer("/buttonRenderer/command/showEngagementPanelEndpoint/identifier/tag")
+        .and_then(Value::as_str)
+        == Some("PAfeature_enablement")
+    {
+        CoverEdit::NeedsPhone
+    } else {
+        CoverEdit::No
+    }
+}
+
+/// The cover in the header an edit's reply carries back.
+pub fn parse_edited_cover(root: &Value) -> Option<Arc<str>> {
+    thumbnail(find_key(
+        root.get("newHeader")?,
+        "musicResponsiveHeaderRenderer",
+    )?)
 }
 
 /// A song's credits dialog from `browseId: "MPTC<videoId>"`. Tolerantly reads
@@ -1692,6 +1723,7 @@ pub fn parse_playlist(root: &Value) -> Option<PlaylistPage> {
         description: playlist_description(header),
         thumbnail: thumbnail(header),
         editable: find_key(root, "musicEditablePlaylistDetailHeaderRenderer").is_some(),
+        cover_edit: playlist_cover_edit(root),
         library: find_header_toggle(root, "musicResponsiveHeaderRenderer"),
         page: parse_playlist_tracks(root),
         extras: root
@@ -5671,6 +5703,31 @@ mod tests {
         let parsed = parse_playlist(&anonymous).expect("the page should parse");
         assert_eq!(parsed.author, None, "no facepile, no author");
         assert_eq!(parsed.author_id, None, "no facepile, no link");
+    }
+
+    /// The three things the header's thumbnail button can be, and none.
+    #[test]
+    fn a_playlists_cover_button_says_whether_it_can_be_changed() {
+        use crate::model::CoverEdit;
+        let with = |command: Value| {
+            playlist_cover_edit(&serde_json::json!({"header":
+                {"thumbnailEditButton": {"buttonRenderer": {"command": command}}}}))
+        };
+        let editor = serde_json::json!({"openPopupAction": {"popup": {"imageEditorRenderer": {}}}});
+        let remove = serde_json::json!({"playlistEditEndpoint": {"actions": [
+            {"action": "ACTION_REMOVE_CUSTOM_THUMBNAIL", "deletedCustomThumbnail": {}}]}});
+        assert_eq!(with(editor.clone()), CoverEdit::Automatic);
+        assert_eq!(
+            with(serde_json::json!({"items": [editor, remove]})),
+            CoverEdit::Custom
+        );
+        assert_eq!(
+            with(serde_json::json!({"showEngagementPanelEndpoint":
+                {"identifier": {"tag": "PAfeature_enablement"}}})),
+            CoverEdit::NeedsPhone
+        );
+        assert_eq!(with(serde_json::json!({})), CoverEdit::No);
+        assert_eq!(playlist_cover_edit(&Value::Null), CoverEdit::No);
     }
 
     /// A created playlist is read from the card in the reply, always as the user's own; without

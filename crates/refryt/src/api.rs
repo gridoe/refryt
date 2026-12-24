@@ -1057,6 +1057,7 @@ impl Api {
             duration_text: duration,
             thumbnail: p.thumbnail,
             editable: p.editable,
+            cover_edit: p.cover_edit,
             privacy: p.privacy,
             in_library: p.library.as_ref().is_some_and(|t| t.in_library),
             library_add: p.library.as_ref().and_then(|t| t.add.clone()),
@@ -1154,6 +1155,7 @@ impl Api {
             // from playlist" rather than risking a write to someone else's list. Same
             // conservatism for the header save control.
             editable: false,
+            cover_edit: model::CoverEdit::No,
             privacy: d
                 .privacy
                 .and_then(|p| model::PlaylistPrivacy::parse(&p.to_string())),
@@ -1796,11 +1798,96 @@ impl Api {
         self.edit_playlist_reply(playlist_id, edit).await
     }
 
+    /// Give one of your playlists a cover of its own, or take that off again with `None`. Returns
+    /// the cover it has now, when the reply shows it. Signed in only, and refused for a channel
+    /// without a verified phone number.
+    pub async fn set_playlist_cover(
+        &self,
+        playlist_id: &str,
+        jpeg: Option<&[u8]>,
+    ) -> Result<Option<std::sync::Arc<str>>> {
+        let uploaded = match jpeg {
+            Some(jpeg) => Some(self.upload_playlist_cover(jpeg).await?),
+            None => None,
+        };
+        let json = self
+            .edit_playlist_json(playlist_id, PlaylistEdit::SetCover { uploaded })
+            .await?;
+        match innertube::parse_edit_reply(&json) {
+            innertube::EditReply::Done => Ok(innertube::parse_edited_cover(&json)),
+            innertube::EditReply::Duplicate(m) | innertube::EditReply::Refused(m) => {
+                anyhow::bail!("YouTube refused the cover for {playlist_id}: {m}")
+            }
+        }
+    }
+
+    /// Hand a picture to YouTube Music's upload address, which answers with an id for it. Not an
+    /// InnerTube call, so it carries the session and the channel itself.
+    async fn upload_playlist_cover(&self, jpeg: &[u8]) -> Result<String> {
+        const UPLOAD: &str =
+            "https://music.youtube.com/playlist_image_upload/playlist_custom_thumbnail";
+        let cookie = self
+            .session_cookie()
+            .await
+            .context("sign in to edit playlists")?;
+        let page_id = crate::settings::load().account_page_id;
+        let http = crate::http::client()
+            .default_headers(default_headers(page_id.as_deref()))
+            .build()
+            .context("could not build the HTTP client")?;
+        let post = |url: &str| {
+            http.post(url)
+                .header("cookie", signed_in_cookie(&cookie))
+                .header("origin", "https://music.youtube.com")
+        };
+        let started = post(UPLOAD)
+            .header("x-goog-upload-protocol", "resumable")
+            .header("x-goog-upload-command", "start")
+            .header("x-goog-upload-header-content-length", jpeg.len())
+            .body("")
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .context("could not start the cover's upload")?;
+        let to = started
+            .headers()
+            .get("x-goog-upload-url")
+            .and_then(|url| url.to_str().ok())
+            // The session goes along, so only ever back to the same address.
+            .filter(|url| url.starts_with(UPLOAD))
+            .context("YouTube gave nowhere to upload the cover to")?;
+        let reply: serde_json::Value = post(to)
+            .header("x-goog-upload-command", "upload, finalize")
+            .header("x-goog-upload-offset", "0")
+            .body(jpeg.to_vec())
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .context("could not upload the cover")?
+            .json()
+            .await
+            .context("could not read the cover upload's answer")?;
+        reply
+            .get("encryptedBlobId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .context("YouTube did not keep the uploaded cover")
+    }
+
     async fn edit_playlist_reply(
         &self,
         playlist_id: &str,
         edit: PlaylistEdit,
     ) -> Result<innertube::EditReply> {
+        let json = self.edit_playlist_json(playlist_id, edit).await?;
+        Ok(innertube::parse_edit_reply(&json))
+    }
+
+    async fn edit_playlist_json(
+        &self,
+        playlist_id: &str,
+        edit: PlaylistEdit,
+    ) -> Result<serde_json::Value> {
         let query = EditPlaylistQuery {
             playlist_id: playlist_id.to_owned(),
             edit,
@@ -1813,7 +1900,7 @@ impl Api {
             .map(ytmapi_rs::json::Json::into_inner)
             .with_context(|| format!("could not edit playlist {playlist_id}"))?;
         dump("REFRYT_DUMP_EDIT", &json);
-        Ok(innertube::parse_edit_reply(&json))
+        Ok(json)
     }
 
     /// Delete one of your own playlists. Signed in only. The path wants the bare id.
@@ -2277,6 +2364,9 @@ pub enum PlaylistEdit {
         description: Option<String>,
         privacy: Option<model::PlaylistPrivacy>,
     },
+    /// Use an uploaded picture as the cover, by the id its upload gave; or, with `None`, go back
+    /// to the one YouTube makes from the songs.
+    SetCover { uploaded: Option<String> },
 }
 
 struct EditPlaylistQuery {
@@ -2334,6 +2424,25 @@ impl ytmapi_rs::query::PostQuery for EditPlaylistQuery {
                 "setVideoId": set_video_id,
                 "movedSetVideoIdSuccessor": before_set_video_id,
             }),
+            PlaylistEdit::SetCover { uploaded } => {
+                let image = serde_json::json!({
+                    "type": "PLAYLIST_IMAGE_TYPE_CUSTOM_THUMBNAIL",
+                    "name": "studio_square_thumbnail",
+                });
+                match uploaded {
+                    Some(id) => serde_json::json!({
+                        "action": "ACTION_SET_CUSTOM_THUMBNAIL",
+                        "addedCustomThumbnail": {
+                            "imageKey": image,
+                            "playlistScottyEncryptedBlobId": id,
+                        },
+                    }),
+                    None => serde_json::json!({
+                        "action": "ACTION_REMOVE_CUSTOM_THUMBNAIL",
+                        "deletedCustomThumbnail": image,
+                    }),
+                }
+            }
             PlaylistEdit::SetMeta {
                 title,
                 description,
