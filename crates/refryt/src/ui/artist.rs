@@ -4,7 +4,7 @@
 //! wide thumbnail (the channel art, ~2.4:1) is painted across the card with the name and the
 //! monthly audience over a bottom scrim; a page whose art is only a square portrait — a channel's
 //! visual header — keeps the circle-art fallback. Below it, Play leads a row of the app's own
-//! controls (Mix, Shuffle, Subscribe, •••) and "Popular" numbers its rows beside the "You Liked"
+//! controls (Shuffle, Mix, Subscribe, •••) and "Popular" numbers its rows beside the "You Liked"
 //! tile, which drops under the list when the card is too narrow for both.
 //!
 //! The shelves are kept as YouTube sends them — Albums, Singles & EPs, Videos, Live performances,
@@ -160,7 +160,7 @@ fn skeleton(app: &App, ui: &mut egui::Ui) {
     }
     ui.add_space(height);
 
-    // The controls: Play, which the page has whenever it has songs. Mix, Shuffle, Subscribe and
+    // The controls: Play, which the page has whenever it has songs. Shuffle, Mix, Subscribe and
     // ••• depend on the artist and the account, so they arrive beside it instead of standing in
     // as shapes that may not become anything.
     ui.add_space(14.0);
@@ -593,7 +593,7 @@ fn circle_header(app: &mut App, ui: &mut egui::Ui) {
                 owner: None,
                 credit_air: 4.0,
                 credit_pt: 13.0,
-                // Play, Mix, Shuffle, Subscribe and ••• are this page's own row below, not
+                // Play, Shuffle, Mix, Subscribe and ••• are this page's own row below, not
                 // `page_header`'s Play/Save/•••.
                 play_size: None,
                 shuffle: None,
@@ -609,7 +609,7 @@ fn circle_header(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(art_bottom - art_top + 4.0);
 }
 
-/// The controls below the header, led by the big Play: Mix and Shuffle as round icon buttons
+/// The controls below the header, led by the big Play: Shuffle and Mix as round icon buttons
 /// (from the header's own targets), Subscribe as an outlined pill carrying its count, and the
 /// page's ••• menu — Share and, when there is a bio, Info.
 fn action_row(app: &mut App, ui: &mut egui::Ui) {
@@ -655,18 +655,17 @@ fn action_row(app: &mut App, ui: &mut egui::Ui) {
                 }
                 ui.add_space(6.0);
             }
-            // Mix leads the pair: when both are on offer, starting a mix is the one worth
-            // reaching for first.
-            if let Some(target) = &a.actions.mix
-                && widgets::icon_button(ui, &p, crate::icons::Icon::Radio, 20.0, false)
-                    .hint("Mix")
+            // Shuffle stands beside Play, where the playlist header has it.
+            if let Some(target) = &a.actions.shuffle
+                && widgets::icon_button(ui, &p, crate::icons::Icon::Shuffle, 20.0, false)
+                    .hint("Shuffle")
                     .clicked()
             {
                 play_target = Some(target.clone());
             }
-            if let Some(target) = &a.actions.shuffle
-                && widgets::icon_button(ui, &p, crate::icons::Icon::Shuffle, 20.0, false)
-                    .hint("Shuffle")
+            if let Some(target) = &a.actions.mix
+                && widgets::icon_button(ui, &p, crate::icons::Icon::Radio, 20.0, false)
+                    .hint("Mix")
                     .clicked()
             {
                 play_target = Some(target.clone());
