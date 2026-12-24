@@ -62,13 +62,14 @@ Name: "{autodesktop}\refryt"; Filename: "{app}\refryt.exe"; Tasks: desktopicon
 Name: "{group}\Uninstall refryt"; Filename: "{uninstallexe}"
 
 [Run]
-; `runasoriginaluser`: the setup is elevated (Program Files), and without this the post-install
-; launch inherits that elevation. An elevated refryt is not just unnecessary — it breaks yt-dlp:
-; its startup PATH scan for ffmpeg dies with `[WinError 448] ... untrusted mount point` the
-; moment it meets a scoop-style junction, because Windows marks junctions made by a
-; non-elevated process as untrusted for elevated ones. That read as "all resolvers failed" on
-; the first launch after installing, and only that one.
-Filename: "{app}\refryt.exe"; Description: "Launch refryt"; Flags: nowait postinstall skipifsilent runasoriginaluser
+; Through Explorer, not directly: Setup runs with Redirection Guard on, and what it starts
+; inherits it, even with `runasoriginaluser`. A refryt that has it breaks yt-dlp, whose startup
+; PATH scan for ffmpeg dies with `[WinError 448] ... untrusted mount point` the moment it meets
+; a scoop-style junction, one made by a non-elevated process. That read as "all resolvers
+; failed" on the first launch after installing, and only that one. Explorer hands the launch to
+; the running shell, so refryt starts as it does from the Start menu.
+; `runasoriginaluser` stays: Setup is elevated (Program Files), and refryt should not be.
+Filename: "{win}\explorer.exe"; Parameters: """{app}\refryt.exe"""; Description: "Launch refryt"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallDelete]
 ; Nothing under {app} to clean up beyond the files listed above — settings and the signed-in
