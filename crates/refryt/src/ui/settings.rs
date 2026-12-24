@@ -374,6 +374,7 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
     let mut corners = app.settings.corners;
     let mut compositor_corners = app.settings.compositor_corners;
     let mut scroll_fades = app.settings.scroll_fades;
+    let mut compact_top_bar = app.settings.compact_top_bar;
     let mut scrollbars = app.settings.scrollbars;
     let mut reduce_motion = app.settings.reduce_motion;
     widgets::setting_group(ui, &p, Some("Window"), |ui, g| {
@@ -475,6 +476,18 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
                 );
             },
         );
+        // Only macOS has buttons on the sidebar's side of the window.
+        if crate::chrome::NATIVE_WINDOW_BUTTONS {
+            toggle_row(
+                g,
+                ui,
+                &p,
+                "setting-compact-top-bar",
+                "Window buttons above the sidebar",
+                "Keeps them in one row with the arrows and search. Off puts them in the sidebar.",
+                &mut compact_top_bar,
+            );
+        }
         toggle_row(
             g,
             ui,
@@ -525,6 +538,7 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
         s.corners = corners;
         s.compositor_corners = compositor_corners;
         s.scroll_fades = scroll_fades;
+        s.compact_top_bar = compact_top_bar;
         s.scrollbars = scrollbars;
         s.reduce_motion = reduce_motion;
     });
