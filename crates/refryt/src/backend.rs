@@ -27,6 +27,15 @@ use crate::model::{
 };
 use crate::player;
 
+/// The cover a playlist has after an edit changed it.
+#[derive(Debug)]
+pub struct NewCover {
+    /// Where to read it from, when the reply showed it.
+    pub url: Option<Arc<str>>,
+    /// A picture that was chosen, rather than YouTube's own from the songs.
+    pub custom: bool,
+}
+
 /// Something finished happening off-thread.
 #[derive(Debug)]
 pub enum Event {
@@ -448,6 +457,19 @@ pub enum Event {
     /// repaints, so the failure carries the id to revert).
     PlaylistEdited {
         id: String,
+        /// Its new cover, when that was part of the edit.
+        cover: Option<NewCover>,
+    },
+    /// The rest of the edit landed, but not the cover.
+    PlaylistCoverFailed {
+        id: String,
+        error: String,
+    },
+    /// The file dialog for a cover closed: with a picture, a reason it can't be one, or neither
+    /// when nothing was picked.
+    CoverPicked {
+        id: String,
+        cover: Option<Result<crate::playlist_cover::Cover, String>>,
     },
     PlaylistEditFailed {
         id: String,
@@ -668,6 +690,7 @@ impl Event {
             | Event::LibraryToggleFailed { error, .. }
             | Event::PageLibraryFailed { error, .. }
             | Event::PlaylistEditFailed { error, .. }
+            | Event::PlaylistCoverFailed { error, .. }
             | Event::PlaylistDeleteFailed { error, .. }
             | Event::PlaylistLibraryFailed { error, .. }
             | Event::PlaylistSaveFailed { error, .. }
@@ -2281,14 +2304,49 @@ impl Backend {
         });
     }
 
-    /// Rename a playlist, set its description, and/or change its visibility. Optimistic: the app
-    /// repaints first and a failure puts the old values back.
+    /// Ask for a picture to use as playlist `id`'s cover. The dialog is made here, on the UI
+    /// thread, as macOS wants, but waited for elsewhere, so the app plays on behind it.
+    pub fn pick_playlist_cover(&self, id: String) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_title("Choose a cover")
+            .add_filter("Pictures", &crate::playlist_cover::EXTENSIONS);
+        // A test aid for debug builds: a scripted run can't reach the system's file dialog.
+        let scripted = std::env::var_os("REFRYT_COVER_FILE").filter(|_| cfg!(debug_assertions));
+        let asked = scripted.is_none().then(|| dialog.pick_file());
+        self.rt.spawn(async move {
+            let path = match asked {
+                Some(asked) => asked.await.map(|file| file.path().to_owned()),
+                None => scripted.map(Into::into),
+            };
+            let cover = match path {
+                Some(path) => Some(
+                    tokio::task::spawn_blocking(move || crate::playlist_cover::read(&path))
+                        .await
+                        .map_err(|_| "That picture can't be read".to_owned())
+                        .and_then(|read| {
+                            read.map_err(|e| {
+                                tracing::warn!(error = %format!("{e:#}"), "unusable cover");
+                                e.to_string()
+                            })
+                        }),
+                ),
+                None => None,
+            };
+            Self::emit(&tx, &ctx, Event::CoverPicked { id, cover });
+        });
+    }
+
+    /// Rename a playlist, set its description, change its visibility and/or its cover. Optimistic
+    /// but for the cover: the app repaints first and a failure puts the old values back. The cover
+    /// goes last, and `Some(None)` takes a chosen one off.
     pub fn update_playlist(
         &self,
         id: String,
         title: String,
         description: Option<String>,
         privacy: Option<crate::model::PlaylistPrivacy>,
+        cover: Option<Option<Arc<Vec<u8>>>>,
     ) {
         let (api, tx, ctx) = (Arc::clone(&self.api), self.tx.clone(), self.ctx.clone());
         self.rt.spawn(async move {
@@ -2298,7 +2356,27 @@ impl Backend {
                 privacy,
             };
             let event = match api.edit_playlist(&id, edit).await {
-                Ok(()) => Event::PlaylistEdited { id },
+                Ok(()) => match cover {
+                    None => Event::PlaylistEdited { id, cover: None },
+                    Some(jpeg) => {
+                        let set = api
+                            .set_playlist_cover(&id, jpeg.as_deref().map(Vec::as_slice))
+                            .await;
+                        match set {
+                            Ok(url) => Event::PlaylistEdited {
+                                id,
+                                cover: Some(NewCover {
+                                    url,
+                                    custom: jpeg.is_some(),
+                                }),
+                            },
+                            Err(e) => Event::PlaylistCoverFailed {
+                                id,
+                                error: format!("{e:#}"),
+                            },
+                        }
+                    }
+                },
                 Err(e) => Event::PlaylistEditFailed {
                     id,
                     error: format!("{e:#}"),

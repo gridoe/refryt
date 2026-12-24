@@ -933,6 +933,20 @@ impl PlaylistPrivacy {
     }
 }
 
+/// Whether a playlist's cover can be changed, as its page header says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CoverEdit {
+    /// Not yours, or the page did not say.
+    #[default]
+    No,
+    /// Yours, but YouTube wants the channel's phone number verified first.
+    NeedsPhone,
+    /// Yours, showing the picture YouTube makes from the songs.
+    Automatic,
+    /// Yours, showing a picture you chose, which can be taken off again.
+    Custom,
+}
+
 /// A full playlist: header plus playable tracks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Playlist {
@@ -954,6 +968,7 @@ pub struct Playlist {
     pub editable: bool,
     /// Public, Unlisted or Private when the response carried it.
     pub privacy: Option<PlaylistPrivacy>,
+    pub cover_edit: CoverEdit,
     /// The header's own library toggle, like [`Album::in_library`]. Playlist headers rarely
     /// carry a bookmark button (neither Liked Music nor an owned list did when checked), so
     /// this is usually `None` and the header save control stays hidden.

@@ -207,6 +207,7 @@ mod tests {
             thumbnail: None,
             privacy: None,
             editable: false,
+            cover_edit: crate::model::CoverEdit::No,
             in_library: false,
             library_add: None,
             library_remove: None,

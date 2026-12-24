@@ -601,6 +601,24 @@ pub(crate) struct PlaylistEditor {
     pub is_local: bool,
     /// The playlist's cover, shown beside the fields.
     pub art: Option<Arc<str>>,
+    /// Whether that can be changed.
+    pub cover_edit: crate::model::CoverEdit,
+    /// Whose playlist it is, for saying which channel YouTube wants verified.
+    pub channel: String,
+    pub cover: CoverChange,
+    /// The file dialog is up: one at a time.
+    pub picking_cover: bool,
+}
+
+/// What the Edit playlist dialog will do to the cover when saved.
+pub(crate) enum CoverChange {
+    Keep,
+    Use {
+        jpeg: Arc<Vec<u8>>,
+        preview: egui::TextureHandle,
+    },
+    /// Back to the one YouTube makes from the songs.
+    Remove,
 }
 
 /// What a playlist said before an edit still waiting on YouTube.
@@ -1247,6 +1265,7 @@ pub(crate) fn build_local_playlist(
         track_count: Some(format!("{} tracks", tracks.len())),
         thumbnail: None,
         editable: true,
+        cover_edit: crate::model::CoverEdit::No,
         privacy: None,
         in_library: false,
         library_add: None,
@@ -7331,9 +7350,44 @@ impl App {
                         "Removed from library"
                     });
                 }
-                Event::PlaylistEdited { id } => {
+                Event::CoverPicked { id, cover } => {
+                    if let Some(editor) = self.playlist_edit.as_mut()
+                        && editor.id == id
+                    {
+                        editor.picking_cover = false;
+                        match cover {
+                            Some(Ok(cover)) => {
+                                editor.cover = CoverChange::Use {
+                                    preview: ctx.load_texture(
+                                        "playlist-cover-preview",
+                                        cover.preview,
+                                        egui::TextureOptions::LINEAR,
+                                    ),
+                                    jpeg: cover.jpeg,
+                                };
+                            }
+                            Some(Err(why)) => self.toast_error(&why),
+                            None => {}
+                        }
+                    }
+                }
+                Event::PlaylistCoverFailed { id, error } => {
+                    tracing::warn!(%id, %error, "playlist cover refused");
+                    self.edit_revert = None;
+                    // The refusal a channel without a verified phone number gets.
+                    self.toast_error(&if error.contains("403") {
+                        "YouTube needs a verified phone number on this channel to change covers"
+                            .to_owned()
+                    } else {
+                        failure_text("Could not change the cover", &error)
+                    });
+                }
+                Event::PlaylistEdited { id, cover } => {
                     tracing::debug!(%id, "playlist updated");
                     self.edit_revert = None;
+                    if let Some(cover) = cover {
+                        self.set_playlist_cover(&id, cover);
+                    }
                     self.toast("Playlist updated");
                 }
                 Event::PlaylistEditFailed { id, error } => {
@@ -9012,7 +9066,46 @@ impl App {
             original_privacy: pl.privacy,
             is_local: pl.source == crate::model::PlaylistSource::Local,
             art: pl.thumbnail.clone(),
+            cover_edit: pl.cover_edit,
+            channel: pl.author.clone(),
+            cover: CoverChange::Keep,
+            picking_cover: false,
         });
+    }
+
+    /// Ask for a picture to use as the cover of the playlist being edited.
+    pub(crate) fn pick_playlist_cover(&mut self) {
+        if let Some(editor) = self.playlist_edit.as_mut()
+            && !editor.picking_cover
+        {
+            editor.picking_cover = true;
+            self.backend.pick_playlist_cover(editor.id.clone());
+        }
+    }
+
+    /// Show a playlist's new cover on its page and wherever the library lists it.
+    fn set_playlist_cover(&mut self, id: &str, cover: crate::backend::NewCover) {
+        self.playlist_changed(id);
+        self.rail_cache.remove(id);
+        if let Some(pl) = self.playlist.as_mut()
+            && pl.id == id
+        {
+            pl.cover_edit = if cover.custom {
+                crate::model::CoverEdit::Custom
+            } else {
+                crate::model::CoverEdit::Automatic
+            };
+            if cover.url.is_some() {
+                pl.thumbnail = cover.url.clone();
+            }
+        }
+        let listed = self.library.playlists.items.iter_mut();
+        let made = self.created_playlists.iter_mut().map(|c| &mut c.playlist);
+        for p in listed.chain(made).filter(|p| p.id == id) {
+            if cover.url.is_some() {
+                p.thumbnail = cover.url.clone();
+            }
+        }
     }
 
     /// Edit a playlist from the rail: edit it here if it is the open page, else navigate and let
@@ -9074,8 +9167,18 @@ impl App {
             description: editor.original_description,
             privacy: editor.original_privacy,
         });
-        self.backend
-            .update_playlist(editor.id, title, changed_description, changed_privacy);
+        let cover = match editor.cover {
+            CoverChange::Keep => None,
+            CoverChange::Use { jpeg, .. } => Some(Some(jpeg)),
+            CoverChange::Remove => Some(None),
+        };
+        self.backend.update_playlist(
+            editor.id,
+            title,
+            changed_description,
+            changed_privacy,
+            cover,
+        );
     }
 
     /// Ask to delete a playlist: raises the confirm modal.
@@ -10663,6 +10766,7 @@ mod tests {
             track_count: Some("4 songs".to_owned()),
             thumbnail: None,
             editable: true,
+            cover_edit: crate::model::CoverEdit::No,
             privacy: None,
             in_library: false,
             library_add: None,
