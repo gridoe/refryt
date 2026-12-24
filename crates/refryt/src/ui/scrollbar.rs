@@ -16,6 +16,9 @@ pub(crate) const REST_W: f32 = 3.5;
 pub(crate) const HOVER_W: f32 = 5.0;
 /// Gap between the thumb and the card's right edge.
 pub(crate) const BORDER_GAP: f32 = 2.5;
+/// Gap between the thumb and the card's top and bottom on Sharp, whose corner is too small to
+/// need clearing: about the same as the gap at its side.
+const SHARP_GAP: f32 = 3.0;
 /// Minimum thumb height so long lists stay grabbable.
 pub(crate) const MIN_THUMB: f32 = 28.0;
 
@@ -48,8 +51,12 @@ pub(crate) fn metrics(
     radii: theme::Radii,
 ) -> Option<Metrics> {
     let max = (content_h - view_h).max(0.0);
-    // Follow the active Corners setting: 20 pt on Round, 10 pt on Soft, 6 pt on Sharp.
-    let corner = (radii.panel as f32).max(6.0);
+    // Follow the active Corners setting: clear of the curve on Round and Soft.
+    let corner = if radii.panel <= 4 {
+        SHARP_GAP
+    } else {
+        radii.panel as f32
+    };
     let top_inset = if top_round { corner } else { 6.0 };
     let bottom_inset = corner;
     if max <= 0.5 || view_h <= top_inset + bottom_inset + 16.0 {
