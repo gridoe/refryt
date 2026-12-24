@@ -3228,10 +3228,11 @@ impl App {
         );
     }
 
-    /// macOS: whether the top bar runs across the whole window with the sidebar below it. Not
-    /// tied to the traffic lights being on screen, so going fullscreen moves no panel.
+    /// macOS: whether the top bar runs across the whole window with the sidebar below it. Only
+    /// while the traffic lights are on screen: fullscreen has none to seat beside the bar, so the
+    /// sidebar takes the window's full height there, as it does with the setting off.
     fn top_bar_spans_window(&self) -> bool {
-        chrome::NATIVE_WINDOW_BUTTONS && !self.decorated && self.settings.compact_top_bar
+        self.traffic_lights_shown && self.settings.compact_top_bar
     }
 
     /// macOS: whether the traffic lights sit on the window above the sidebar rather than in its
