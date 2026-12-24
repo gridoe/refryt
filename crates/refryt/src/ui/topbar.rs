@@ -69,7 +69,9 @@ pub fn top_bar(app: &mut App, ui: &mut egui::Ui) {
     // pointer position, so a pointer-anchored popup would never render.
     // Stats gives its place up before the search would run over it, and waits under the chip.
     let spacing = right.spacing().item_spacing.x;
-    let left = if app.lights_over_rail() {
+    // macOS with the traffic lights above the sidebar: they reach into this bar, so back and
+    // forward start clear of them.
+    let left = if app.lights_above_sidebar() {
         (app.traffic_lights_right() + 14.0 - rect.left()).max(0.0)
     } else {
         0.0
@@ -106,11 +108,7 @@ pub fn top_bar(app: &mut App, ui: &mut egui::Ui) {
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
 
-    // macOS with the sidebar folded: the traffic lights sit above the rail and reach into this
-    // bar, so back and forward start clear of them.
-    if app.lights_over_rail() {
-        bar.add_space((app.traffic_lights_right() + 14.0 - rect.left()).max(0.0));
-    }
+    bar.add_space(left);
     let can_back = app.can_go_back();
     let can_forward = app.can_go_forward();
     let back = history_button(&mut bar, &p, Icon::ChevronLeft, can_back);
@@ -119,7 +117,7 @@ pub fn top_bar(app: &mut App, ui: &mut egui::Ui) {
     bar.add_space(12.0);
     // The gap wins over the search's comfortable minimum: in a narrow window the pill keeps
     // shrinking rather than running up against the History clock.
-    let search_w = (rect.width() - LEFT_W - reserved).clamp(MIN_SEARCH_W, SEARCH_W);
+    let search_w = (rect.width() - left - LEFT_W - reserved).clamp(MIN_SEARCH_W, SEARCH_W);
     search_field(app, &mut bar, search_w);
 
     if back.clicked() && can_back {

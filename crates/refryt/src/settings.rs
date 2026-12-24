@@ -338,6 +338,10 @@ pub struct Settings {
     /// fullscreen player, which always fades). Off by default; it is worth most on a see-through
     /// window, where a list otherwise stops at a hard line over the desktop.
     pub scroll_fades: bool,
+    /// macOS: the top bar runs across the whole window, above the sidebar, with Back, Forward and
+    /// the search right beside the traffic lights. Off, the lights sit inside the sidebar card and
+    /// the bar starts after it. On by default; other platforms ignore it.
+    pub compact_top_bar: bool,
     /// Minimal overlay scrollbars on scrollable panels. On by default.
     pub scrollbars: bool,
     /// Turn off hover fades, page transitions, and other animations. Effective when either this
@@ -476,6 +480,7 @@ impl Default for Settings {
             corners: crate::theme::Corners::default(),
             compositor_corners: false,
             scroll_fades: false,
+            compact_top_bar: true,
             scrollbars: true,
             reduce_motion: false,
             adaptive_art_color: true,

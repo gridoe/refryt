@@ -3159,9 +3159,9 @@ impl App {
     }
 
     /// macOS: keep the system's window buttons in the window's top-left corner, centred on the
-    /// top bar — inside the sidebar card when it is wide, above the rail when it is folded (see
-    /// [`Self::lights_over_rail`]). Hidden while the window is fullscreen or the fullscreen player
-    /// is up, which have no corner for them. A no-op elsewhere and with `--decorated`.
+    /// top bar — above the sidebar, or inside its card (see [`Self::lights_above_sidebar`]).
+    /// Hidden while the window is fullscreen or the fullscreen player is up, which have no corner
+    /// for them. A no-op elsewhere and with `--decorated`.
     fn place_traffic_lights(&mut self, fullscreen: bool) {
         let fullscreen = fullscreen || self.traffic_lights.window_fullscreen();
         self.traffic_lights_shown = chrome::NATIVE_WINDOW_BUTTONS && !self.decorated && !fullscreen;
@@ -3175,11 +3175,31 @@ impl App {
         );
     }
 
-    /// macOS, sidebar folded to the rail: the traffic lights keep their place from the wide
-    /// sidebar, which is wider than the rail, so they sit on the window above it instead of in
-    /// the card, and the rail starts below them, level with the page card.
-    pub(crate) fn lights_over_rail(&self) -> bool {
-        self.traffic_lights_shown && self.sidebar_rail
+    /// macOS: whether the top bar runs across the whole window with the sidebar below it. Not
+    /// tied to the traffic lights being on screen, so going fullscreen moves no panel.
+    fn top_bar_spans_window(&self) -> bool {
+        chrome::NATIVE_WINDOW_BUTTONS && !self.decorated && self.settings.compact_top_bar
+    }
+
+    /// macOS: whether the traffic lights sit on the window above the sidebar rather than in its
+    /// card. Always so with the bar across the window; otherwise only over the folded rail, which
+    /// is too narrow to hold them, and which then starts below them, level with the page card.
+    pub(crate) fn lights_above_sidebar(&self) -> bool {
+        self.traffic_lights_shown && (self.sidebar_rail || self.top_bar_spans_window())
+    }
+
+    /// The top bar, across whatever width the panels before it have left.
+    fn top_bar_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("topbar")
+            .exact_size(theme::TITLEBAR_HEIGHT)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(egui::Margin::symmetric(theme::GUTTER as i8 + 6, 0)),
+            )
+            .show(ui, |ui| ui::topbar::top_bar(self, ui));
     }
 
     /// The right edge of the traffic lights in points from the window's left, while they are on
@@ -9937,7 +9957,8 @@ impl eframe::App for App {
             // Claim order is the shell. The player bar goes first so it spans the whole window;
             // the sidebar second so it runs from the top edge down to the player; the top bar
             // third so it covers everything to the right of the rail and its window buttons stay
-            // in the window's corner; the queue after that; the content takes what is left.
+            // in the window's corner; the queue after that; the content takes what is left. On
+            // macOS the top bar can go before the sidebar instead, across the whole window.
             let card = |fill: Color32, margin: egui::Margin| {
                 egui::Frame::NONE
                     .fill(fill)
@@ -10000,11 +10021,22 @@ impl eframe::App for App {
                 sidebar_pref,
                 theme::SIDEBAR_RAIL..=sidebar_max,
             );
+            let bar_spans = self.top_bar_spans_window();
+            if bar_spans {
+                // The bar's own drag surface stops at its margin.
+                let edge = egui::Rect::from_min_max(
+                    egui::Pos2::ZERO,
+                    egui::pos2(f32::from(g + 6), theme::TITLEBAR_HEIGHT),
+                );
+                chrome::drag_surface(ui, edge, self.decorated, "topbar-edge");
+                self.top_bar_panel(ui);
+            }
             let widgets = ui.visuals().widgets.clone();
             quiet_panel_edges(ui);
             // The corner above the rail, where the traffic lights sit when the sidebar is folded,
             // belongs to no panel; it drags the window like the rest of the title bar.
-            if self.lights_over_rail() {
+            let lights_over_rail = !bar_spans && self.lights_above_sidebar();
+            if lights_over_rail {
                 let corner = egui::Rect::from_min_max(
                     egui::Pos2::ZERO,
                     egui::pos2(theme::SIDEBAR_RAIL, theme::TITLEBAR_HEIGHT),
@@ -10020,7 +10052,9 @@ impl eframe::App for App {
                     card(p.card_fill(), theme::CARD_INSET).outer_margin(egui::Margin {
                         left: g,
                         right: 0,
-                        top: if self.lights_over_rail() {
+                        top: if bar_spans {
+                            0
+                        } else if lights_over_rail {
                             theme::TITLEBAR_HEIGHT as i8
                         } else {
                             g
@@ -10040,16 +10074,9 @@ impl eframe::App for App {
             self.remember_panel_width(&ctx, PanelEdge::Sidebar);
             ui.visuals_mut().widgets = widgets.clone();
 
-            egui::Panel::top("topbar")
-                .exact_size(theme::TITLEBAR_HEIGHT)
-                .resizable(false)
-                .show_separator_line(false)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(Color32::TRANSPARENT)
-                        .inner_margin(egui::Margin::symmetric(g + 6, 0)),
-                )
-                .show(ui, |ui| ui::topbar::top_bar(self, ui));
+            if !bar_spans {
+                self.top_bar_panel(ui);
+            }
 
             if right_open {
                 // The queue is auxiliary, so it yields before the page does: a flat 300 is 40%
