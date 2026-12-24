@@ -2393,7 +2393,6 @@ impl App {
         // names a theme, so an old settings file and `--scheme` both resolve against it.
         theme::custom::seed();
         widgets::init_reduced_motion();
-        widgets::set_reduced_motion(settings.reduce_motion);
         let mut custom_themes = theme::custom::load();
         // The desktop's themes. GTK takes a child process: waited for when it is the theme about
         // to paint, so the first frame isn't another theme's; otherwise read only once Settings
@@ -3066,9 +3065,6 @@ impl App {
             || self.settings.compositor_corners != before.compositor_corners
         {
             self.repaint_palette(ctx);
-        }
-        if self.settings.reduce_motion != before.reduce_motion {
-            widgets::set_reduced_motion(self.settings.reduce_motion);
         }
         if self.settings.quality != before.quality {
             self.backend
