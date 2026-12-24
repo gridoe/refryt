@@ -2035,23 +2035,9 @@ pub(crate) fn track_ring_due(waited: std::time::Duration) -> Result<(), std::tim
 /// Whether the desktop asks for less motion. Read once, at startup, by [`init_reduced_motion`].
 static DESKTOP_REDUCED_MOTION: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-/// Whether the user turned on Settings -> Appearance -> Reduce motion.
-static SETTING_REDUCED_MOTION: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-fn effective_reduced_motion(desktop: bool, setting: bool) -> bool {
-    desktop || setting
-}
-
-pub(crate) fn set_reduced_motion(on: bool) {
-    SETTING_REDUCED_MOTION.store(on, std::sync::atomic::Ordering::Relaxed);
-}
 
 pub(crate) fn reduced_motion() -> bool {
-    effective_reduced_motion(
-        DESKTOP_REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed),
-        SETTING_REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed),
-    )
+    DESKTOP_REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Duration for a UI animation, or `0.0` (instant) while reduced motion is in force.
@@ -6359,14 +6345,6 @@ mod tests {
         assert!(!kde_animations_off("[KDE]\nAnimationDurationFactor=0.5\n"));
         assert!(!kde_animations_off("[Other]\nAnimationDurationFactor=0\n"));
         assert!(!kde_animations_off(""));
-    }
-
-    #[test]
-    fn reduced_motion_ors_desktop_and_setting() {
-        assert!(!effective_reduced_motion(false, false));
-        assert!(effective_reduced_motion(true, false));
-        assert!(effective_reduced_motion(false, true));
-        assert!(effective_reduced_motion(true, true));
     }
 
     #[test]
