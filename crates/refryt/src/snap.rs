@@ -215,9 +215,11 @@ mod win {
     };
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, HTCLIENT, HTMAXBUTTON, WM_CAPTURECHANGED, WM_LBUTTONUP, WM_MOUSEMOVE,
-        WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-        WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP,
+        GetClientRect, HTCLIENT, HTMAXBUTTON, NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WM_CAPTURECHANGED, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
+        WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONDOWN,
+        WM_NCRBUTTONUP,
     };
 
     use super::{Area, Pointer, inside};
@@ -285,6 +287,19 @@ mod win {
             tracing::warn!("snap layouts: could not watch the window");
             return;
         }
+        // The window's client area was worked out before this was listening: have it done again.
+        // SAFETY: the same window; nothing but the frame is touched.
+        unsafe {
+            SetWindowPos(
+                handle.hwnd.get() as HWND,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
         ctx.add_plugin(Feed);
     }
 
@@ -356,6 +371,22 @@ mod win {
         // Whether a non-client message is about our button.
         let ours = wparam == HTMAXBUTTON as WPARAM;
         match msg {
+            // winit moves a borderless window's client area down a pixel for a drop shadow, unless
+            // it is maximised or fullscreen. The flyout never shows on a window whose client area
+            // does not start at its top edge, so the pixel is taken back. The shadow stays: DWM
+            // draws it for the frame `blur.rs` extends into the window.
+            WM_NCCALCSIZE if wparam != 0 => {
+                let params = lparam as *mut NCCALCSIZE_PARAMS;
+                // SAFETY: with `wParam` set, `lParam` points to this for the length of the message.
+                let window = unsafe { (*params).rgrc[0] };
+                let result = unsafe { DefSubclassProc(h, msg, wparam, lparam) };
+                let area = unsafe { &mut (*params).rgrc[0] };
+                if area.top == window.top + 1 && area.bottom == window.bottom + 1 {
+                    area.top = window.top;
+                    area.bottom = window.bottom;
+                }
+                return result;
+            }
             WM_NCHITTEST => {
                 let hit = unsafe { DefSubclassProc(h, msg, wparam, lparam) };
                 let (x, y) = unsafe { client(h, lparam) };
