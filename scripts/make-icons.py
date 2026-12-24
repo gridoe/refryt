@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""Render the app's icon set from its two SVGs.
-
-    assets/icons/app/refryt.svg         the logo, for 48 px and up
-    assets/icons/app/refryt-small.svg   the same logo with less in it, for 32 px and under
+"""Render the app's icon set from its logo, assets/icons/app/refryt.svg.
 
 Writes, all in assets/icons/app:
 
@@ -11,7 +8,7 @@ Writes, all in assets/icons/app:
     refryt.ico                          the multi-size icon the Windows build embeds
     Refryt.icon/Assets/refryt.png       the layer Icon Composer puts on its own background
 
-Run after changing either SVG:  python3 scripts/make-icons.py
+Run after changing the SVG:  python3 scripts/make-icons.py
 
 Needs `rsvg-convert` (librsvg) and Pillow. The results are committed, so no build needs either.
 """
@@ -26,7 +23,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "assets/icons/app")
 SIZES = (16, 32, 48, 64, 128, 256, 512)
 ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
-SMALL_UP_TO = 32
 MASTER = 1024
 # How much of the macOS tile the logo's canvas covers. The system draws the tile round it.
 MACOS_CANVAS = 726
@@ -34,9 +30,8 @@ MACOS_CANVAS = 726
 
 def render(size: int) -> Image.Image:
     """The logo drawn at `size`, from the vector rather than shrunk from a larger picture."""
-    name = "refryt-small.svg" if size <= SMALL_UP_TO else "refryt.svg"
     png = subprocess.run(
-        ["rsvg-convert", "-w", str(size), "-h", str(size), os.path.join(OUT, name)],
+        ["rsvg-convert", "-w", str(size), "-h", str(size), os.path.join(OUT, "refryt.svg")],
         check=True,
         stdout=subprocess.PIPE,
     ).stdout

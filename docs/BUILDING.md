@@ -161,7 +161,7 @@ is copied from `assets/fonts` into the package (a native dev run finds the same 
 repository path compiled into `emoji.rs`).
 
 The `.exe` carries its own icon (`assets/icons/app/refryt.ico`, drawn by
-`scripts/make-icons.py` from the same SVGs as the Linux icon set) via `build.rs` +
+`scripts/make-icons.py` from the same SVG as the Linux icon set) via `build.rs` +
 `embed-resource` — Windows-only, and gated on the actual cross-compile *target*, not the host
 running the build, which is what lets it stay a no-op on every other platform without a `cfg`
 that would just check the wrong thing.
