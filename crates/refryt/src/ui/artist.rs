@@ -160,13 +160,24 @@ fn skeleton(app: &App, ui: &mut egui::Ui) {
     }
     ui.add_space(height);
 
-    // The controls: Play, which the page has whenever it has songs. Shuffle, Mix, Subscribe and
+    // The controls: Play and Shuffle, which the page has whenever it has songs. Mix, Subscribe and
     // ••• depend on the artist and the account, so they arrive beside it instead of standing in
     // as shapes that may not become anything.
     ui.add_space(14.0);
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(56.0, 56.0), egui::Sense::hover());
         widgets::skeleton_play_button(ui, &p, rect);
+        ui.add_space(6.0);
+        // Dimmed until there are songs behind it, as on a loading playlist.
+        let (rect, _) = ui.allocate_exact_size(vec2(34.0, 34.0), egui::Sense::hover());
+        if widgets::skeleton_visible(ui) {
+            crate::icons::Icon::Shuffle
+                .image(p.secondary.gamma_multiply(0.45), 20.0)
+                .paint_at(
+                    ui,
+                    egui::Rect::from_center_size(rect.center(), vec2(20.0, 20.0)),
+                );
+        }
     });
 
     // Top songs, beside You Liked when the page will show it — known before the page is, from
@@ -610,7 +621,7 @@ fn circle_header(app: &mut App, ui: &mut egui::Ui) {
 }
 
 /// The controls below the header, led by the big Play: Shuffle and Mix as round icon buttons
-/// (from the header's own targets), Subscribe as an outlined pill carrying its count, and the
+/// (Mix from the header's own target), Subscribe as an outlined pill carrying its count, and the
 /// page's ••• menu — Share and, when there is a bio, Info.
 fn action_row(app: &mut App, ui: &mut egui::Ui) {
     let playing = app
@@ -620,14 +631,16 @@ fn action_row(app: &mut App, ui: &mut egui::Ui) {
     let signed_in = app.signed_in();
     // `Artist::id`, not `App::artist_id()`: the subscribe endpoint targets the channel the
     // response's own subscribe button names, which can differ from the page's browse id (see
-    // `App::artist_id`'s doc). Mix/Shuffle seeds have always travelled this way too.
+    // `App::artist_id`'s doc). The Mix seed has always travelled this way too.
     let id = app
         .artist
         .as_ref()
         .map(|a| a.id.clone())
         .unwrap_or_default();
     let mut play_clicked = false;
-    let mut play_target = None;
+    let shuffled = app.q.is_shuffled();
+    let mut shuffle_clicked = false;
+    let mut mix_target = None;
     let mut subscribe_to = None;
     // Played here before: their stats page is a button away.
     let has_plays = your_plays(app).is_some();
@@ -654,21 +667,19 @@ fn action_row(app: &mut App, ui: &mut egui::Ui) {
                     play_clicked = true;
                 }
                 ui.add_space(6.0);
-            }
-            // Shuffle stands beside Play, where the playlist header has it.
-            if let Some(target) = &a.actions.shuffle
-                && widgets::icon_button(ui, &p, crate::icons::Icon::Shuffle, 20.0, false)
-                    .hint("Shuffle")
-                    .clicked()
-            {
-                play_target = Some(target.clone());
+                // The playlist header's Shuffle: it turns shuffle on or off for Play, and never
+                // starts anything itself.
+                shuffle_clicked =
+                    widgets::icon_button(ui, &p, crate::icons::Icon::Shuffle, 20.0, shuffled)
+                        .hint(crate::ui::tips::shuffle(shuffled))
+                        .clicked();
             }
             if let Some(target) = &a.actions.mix
                 && widgets::icon_button(ui, &p, crate::icons::Icon::Radio, 20.0, false)
                     .hint("Mix")
                     .clicked()
             {
-                play_target = Some(target.clone());
+                mix_target = Some(target.clone());
             }
             if has_plays
                 && widgets::icon_button(ui, &p, crate::icons::Icon::ChartColumn, 18.0, false)
@@ -774,7 +785,10 @@ fn action_row(app: &mut App, ui: &mut egui::Ui) {
             app.play_collection(tracks);
         }
     }
-    if let Some(target) = play_target {
+    if shuffle_clicked {
+        app.toggle_shuffle();
+    }
+    if let Some(target) = mix_target {
         app.play_target(id.clone(), target);
     }
     if let Some((subscribe, params)) = subscribe_to {
