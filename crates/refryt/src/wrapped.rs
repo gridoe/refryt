@@ -11,7 +11,7 @@ use egui::Color32;
 use image::imageops::FilterType;
 use skrifa::instance::Size;
 use skrifa::outline::{DrawSettings, OutlinePen};
-use skrifa::raw::FileRef;
+use skrifa::raw::{FileRef, TableProvider as _};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use tiny_skia::{
     Color, FillRule, GradientStop, Mask, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Point,
@@ -232,7 +232,7 @@ pub fn render_png(
 
 fn render_pixmap(data: &CardData, palette: &Palette, cover_bytes: Option<&[u8]>) -> Result<Pixmap> {
     let mut pixmap = Pixmap::new(CARD_W, CARD_H).context("allocate wrapped pixmap")?;
-    let fonts = FontStack::load();
+    let fonts = FontStack::load(data);
     let colors = CardColors::from_palette(palette);
 
     // 1. Solid card background in the active theme's panel colour.
@@ -789,8 +789,17 @@ struct FontStack {
     faces: Vec<FontRef<'static>>,
 }
 
+/// One glyph placed on a line that starts at the origin.
+struct Placed {
+    face: usize,
+    glyph: GlyphId,
+    x: f32,
+    y: f32,
+}
+
 impl FontStack {
-    fn load() -> Self {
+    /// The faces the UI starts with, and one for each other script the card's names are in.
+    fn load(data: &CardData) -> Self {
         let mut faces = Vec::new();
         if let Ok(inter) = FontRef::new(theme::INTER_FONT) {
             faces.push(inter);
@@ -803,39 +812,87 @@ impl FontStack {
         if let Some(emoji) = first_font(theme::NOTO_EMOJI_FONT) {
             faces.push(emoji);
         }
-        Self { faces }
-    }
-
-    fn resolve(&self, ch: char) -> Option<(&FontRef<'static>, GlyphId)> {
-        for face in &self.faces {
-            if let Some(gid) = face.charmap().map(ch) {
-                return Some((face, gid));
+        let mut stack = Self { faces };
+        for ch in data
+            .top_artists
+            .iter()
+            .chain(&data.top_songs)
+            .flat_map(|name| name.chars())
+        {
+            if stack.resolve(ch).is_none()
+                && let Some(face) = crate::script_fonts::face_for(ch).and_then(|f| f.font())
+            {
+                stack.faces.push(face);
             }
         }
-        None
+        stack
+    }
+
+    fn resolve(&self, ch: char) -> Option<usize> {
+        self.faces
+            .iter()
+            .position(|face| face.charmap().map(ch).is_some())
+    }
+
+    /// `text` cut into stretches one face draws whole. A space stays with the word before it,
+    /// or the words of a right-to-left name would be laid out one by one from the left.
+    fn runs(&self, text: &str) -> Vec<(usize, String)> {
+        let mut runs: Vec<(usize, String)> = Vec::new();
+        for ch in text.chars() {
+            if let Some((face, run)) = runs.last_mut()
+                && (ch.is_whitespace() || matches!(ch, '\u{200C}' | '\u{200D}'))
+                && self.faces[*face].charmap().map(ch).is_some()
+            {
+                run.push(ch);
+                continue;
+            }
+            let Some(face) = self.resolve(ch) else {
+                continue;
+            };
+            match runs.last_mut() {
+                Some((last, run)) if *last == face => run.push(ch),
+                _ => runs.push((face, ch.to_string())),
+            }
+        }
+        runs
+    }
+
+    /// Every glyph of `text`, and how wide the line is. Shaped as the app's own text is: letters
+    /// placed one after another put Hindi vowel signs on the wrong side and leave Arabic
+    /// backwards and unjoined.
+    fn layout(&self, text: &str, size: f32, weight: f32, tracking_em: f32) -> (Vec<Placed>, f32) {
+        let mut placed = Vec::new();
+        let mut cursor = 0.0_f32;
+        for (index, run) in self.runs(text) {
+            let face = &self.faces[index];
+            let units = f32::from(face.head().map_or(1000, |head| head.units_per_em()));
+            let scale = size / units;
+            let instance = harfrust::ShaperInstance::from_variations(face, [("wght", weight)]);
+            let data = harfrust::ShaperData::new(face);
+            let shaper = data.shaper(face).instance(Some(&instance)).build();
+            let mut buffer = harfrust::UnicodeBuffer::new();
+            buffer.push_str(&run);
+            buffer.guess_segment_properties();
+            let shaped = shaper.shape(buffer, harfrust::ShapeOptions::new());
+            for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
+                // A mark has no width of its own, and takes no tracking either.
+                if pos.x_advance > 0 && !placed.is_empty() {
+                    cursor += size * tracking_em;
+                }
+                placed.push(Placed {
+                    face: index,
+                    glyph: GlyphId::new(info.glyph_id),
+                    x: cursor + pos.x_offset as f32 * scale,
+                    y: pos.y_offset as f32 * scale,
+                });
+                cursor += pos.x_advance as f32 * scale;
+            }
+        }
+        (placed, cursor)
     }
 
     fn measure(&self, text: &str, size: f32, weight: f32, tracking_em: f32) -> f32 {
-        let sz = Size::new(size);
-        let tracking = size * tracking_em;
-        let mut cursor = 0.0_f32;
-        let mut count = 0_usize;
-        for ch in text.chars() {
-            let Some((face, gid)) = self.resolve(ch) else {
-                continue;
-            };
-            let loc = face.axes().location([("wght", weight)]);
-            let adv = face
-                .glyph_metrics(sz, &loc)
-                .advance_width(gid)
-                .unwrap_or(0.0);
-            if count > 0 {
-                cursor += tracking;
-            }
-            cursor += adv;
-            count += 1;
-        }
-        cursor
+        self.layout(text, size, weight, tracking_em).1
     }
 
     fn truncate(&self, text: &str, size: f32, weight: f32, tracking_em: f32, max_w: f32) -> String {
@@ -871,31 +928,20 @@ impl FontStack {
         weight: f32,
         tracking_em: f32,
     ) -> Option<(Path, Rect)> {
-        let sz = Size::new(size);
-        let tracking = size * tracking_em;
         let mut pen = SkiaPen {
             pb: PathBuilder::new(),
             x_off: 0.0,
+            y_off: 0.0,
         };
-        let mut count = 0_usize;
-        for ch in text.chars() {
-            let Some((face, gid)) = self.resolve(ch) else {
-                continue;
-            };
-            if count > 0 {
-                pen.x_off += tracking;
-            }
+        for placed in self.layout(text, size, weight, tracking_em).0 {
+            let face = &self.faces[placed.face];
             let loc = face.axes().location([("wght", weight)]);
-            let adv = face
-                .glyph_metrics(sz, &loc)
-                .advance_width(gid)
-                .unwrap_or(0.0);
-            if let Some(outline) = face.outline_glyphs().get(gid) {
-                let settings = DrawSettings::unhinted(sz, &loc);
+            if let Some(outline) = face.outline_glyphs().get(placed.glyph) {
+                pen.x_off = placed.x;
+                pen.y_off = placed.y;
+                let settings = DrawSettings::unhinted(Size::new(size), &loc);
                 let _ = outline.draw(settings, &mut pen);
             }
-            pen.x_off += adv;
-            count += 1;
         }
         let path = pen.pb.finish()?;
         let bounds = path.bounds();
@@ -913,30 +959,36 @@ fn first_font(bytes: &'static [u8]) -> Option<FontRef<'static>> {
 struct SkiaPen {
     pb: PathBuilder,
     x_off: f32,
+    y_off: f32,
+}
+
+impl SkiaPen {
+    /// Font outlines count upwards, the picture downwards.
+    fn at(&self, x: f32, y: f32) -> (f32, f32) {
+        (self.x_off + x, -(self.y_off + y))
+    }
 }
 
 impl OutlinePen for SkiaPen {
     fn move_to(&mut self, x: f32, y: f32) {
-        self.pb.move_to(self.x_off + x, -y);
+        let (x, y) = self.at(x, y);
+        self.pb.move_to(x, y);
     }
 
     fn line_to(&mut self, x: f32, y: f32) {
-        self.pb.line_to(self.x_off + x, -y);
+        let (x, y) = self.at(x, y);
+        self.pb.line_to(x, y);
     }
 
     fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
-        self.pb.quad_to(self.x_off + cx0, -cy0, self.x_off + x, -y);
+        let ((cx0, cy0), (x, y)) = (self.at(cx0, cy0), self.at(x, y));
+        self.pb.quad_to(cx0, cy0, x, y);
     }
 
     fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
-        self.pb.cubic_to(
-            self.x_off + cx0,
-            -cy0,
-            self.x_off + cx1,
-            -cy1,
-            self.x_off + x,
-            -y,
-        );
+        let ((cx0, cy0), (cx1, cy1)) = (self.at(cx0, cy0), self.at(cx1, cy1));
+        let (x, y) = self.at(x, y);
+        self.pb.cubic_to(cx0, cy0, cx1, cy1, x, y);
     }
 
     fn close(&mut self) {
@@ -1076,5 +1128,42 @@ mod tests {
             default_filename(StatsRange::All),
             "refryt-wrapped-all-time.png"
         );
+    }
+
+    /// Names in other scripts keep every letter, in one piece where one font has them.
+    #[test]
+    fn a_line_is_cut_only_where_the_font_changes() {
+        let fonts = FontStack::load(&sample(StatsRange::Today));
+        let runs = fonts.runs("Ado and Friends");
+        assert_eq!(runs, [(0, "Ado and Friends".to_owned())]);
+        let (placed, width) = fonts.layout("Ado", 32.0, 700.0, 0.0);
+        assert_eq!(placed.len(), 3);
+        assert!(placed.windows(2).all(|pair| pair[0].x < pair[1].x));
+        assert!(width > placed[2].x);
+    }
+
+    /// An Arabic name reads from the right: its first letter is the last one across. Skipped
+    /// where no font has the script.
+    #[test]
+    fn a_right_to_left_name_is_laid_out_from_the_right() {
+        let name = "عمرو دياب";
+        let mut data = sample(StatsRange::Today);
+        data.top_artists = vec![name.into()];
+        let fonts = FontStack::load(&data);
+        if fonts.resolve('ع').is_none() {
+            return;
+        }
+        let runs = fonts.runs(name);
+        assert_eq!(runs.len(), 1, "the space must not split the name");
+        let alone = |s: &str| fonts.layout(s, 32.0, 400.0, 0.0).0;
+        let whole = alone(name);
+        // The last word is drawn first, so its glyphs lead.
+        let last_word: Vec<GlyphId> = alone("دياب").iter().map(|p| p.glyph).collect();
+        let leading: Vec<GlyphId> = whole
+            .iter()
+            .map(|p| p.glyph)
+            .take(last_word.len())
+            .collect();
+        assert_eq!(leading, last_word);
     }
 }

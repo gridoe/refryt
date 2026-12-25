@@ -68,6 +68,7 @@ pub mod playback;
 pub mod player;
 pub mod playlist_cover;
 pub mod queue;
+pub mod script_fonts;
 pub mod search_history;
 pub mod settings;
 pub mod sleep_timer;

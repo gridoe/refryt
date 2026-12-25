@@ -18,6 +18,9 @@ egui_extras.workspace = true
 image.workspace = true
 memmap2 = "0.9"
 skrifa = "0.44"
+# Shaping the names on the shareable stats card (`wrapped.rs`). Already compiled for `epaint`, at
+# this version, so it adds an edge rather than a crate.
+harfrust = "0.12"
 # Offscreen PNG rendering for the Stats page's shareable wrapped card (`wrapped.rs`). Already
 # compiled for `egui_extras`' SVG loader, at this version, so it adds an edge rather than a crate.
 tiny-skia = "0.11"
