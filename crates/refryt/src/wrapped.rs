@@ -11,12 +11,14 @@ use egui::Color32;
 use image::imageops::FilterType;
 use skrifa::instance::Size;
 use skrifa::outline::{DrawSettings, OutlinePen};
-use skrifa::raw::FileRef;
+use skrifa::raw::{FileRef, TableProvider as _};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use tiny_skia::{
     Color, FillRule, GradientStop, Mask, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Point,
     RadialGradient, Rect, SpreadMode, Stroke, Transform,
 };
+use unicode_bidi::BidiInfo;
+use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::listening_stats::{Report, StatsRange};
 use crate::model::Entry;
@@ -232,7 +234,7 @@ pub fn render_png(
 
 fn render_pixmap(data: &CardData, palette: &Palette, cover_bytes: Option<&[u8]>) -> Result<Pixmap> {
     let mut pixmap = Pixmap::new(CARD_W, CARD_H).context("allocate wrapped pixmap")?;
-    let fonts = FontStack::load();
+    let fonts = FontStack::load(data);
     let colors = CardColors::from_palette(palette);
 
     // 1. Solid card background in the active theme's panel colour.
@@ -789,8 +791,17 @@ struct FontStack {
     faces: Vec<FontRef<'static>>,
 }
 
+/// One glyph placed on a line that starts at the origin.
+struct Placed {
+    face: usize,
+    glyph: GlyphId,
+    x: f32,
+    y: f32,
+}
+
 impl FontStack {
-    fn load() -> Self {
+    /// The faces the UI starts with, and one for each other script the card's names are in.
+    fn load(data: &CardData) -> Self {
         let mut faces = Vec::new();
         if let Ok(inter) = FontRef::new(theme::INTER_FONT) {
             faces.push(inter);
@@ -803,64 +814,155 @@ impl FontStack {
         if let Some(emoji) = first_font(theme::NOTO_EMOJI_FONT) {
             faces.push(emoji);
         }
-        Self { faces }
-    }
-
-    fn resolve(&self, ch: char) -> Option<(&FontRef<'static>, GlyphId)> {
-        for face in &self.faces {
-            if let Some(gid) = face.charmap().map(ch) {
-                return Some((face, gid));
+        let mut stack = Self { faces };
+        let mut found = Vec::new();
+        for ch in data
+            .top_artists
+            .iter()
+            .chain(&data.top_songs)
+            .flat_map(|name| name.chars())
+        {
+            // A rare letter can be missing from its script's font as well.
+            if stack.resolve(ch).is_none()
+                && let Some(face) = crate::script_fonts::face_for(ch)
+                && !found.contains(&face)
+            {
+                found.push(face);
+                stack.faces.extend(face.font());
             }
         }
-        None
+        stack
+    }
+
+    fn has(&self, face: usize, ch: char) -> bool {
+        self.faces[face]
+            .charmap()
+            .map(ch)
+            .is_some_and(|glyph| glyph != GlyphId::NOTDEF)
+    }
+
+    fn resolve(&self, ch: char) -> Option<usize> {
+        (0..self.faces.len()).find(|&face| self.has(face, ch))
+    }
+
+    /// `text` cut into stretches one face draws whole. A letter keeps its marks, and a space
+    /// stays with the word before it, or an Arabic name would be shaped word by word.
+    fn runs(&self, text: &str) -> Vec<(usize, String)> {
+        let mut runs: Vec<(usize, String)> = Vec::new();
+        let mut push = |face: usize, part: &str| match runs.last_mut() {
+            Some((last, run)) if *last == face => run.push_str(part),
+            _ => runs.push((face, part.to_owned())),
+        };
+        let mut before = None;
+        for letter in text.graphemes(true) {
+            // The shaper hides joiners and variation selectors, so no face needs to have them.
+            let whole = |face: usize| {
+                letter
+                    .chars()
+                    .filter(|c| !matches!(c, '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}'))
+                    .all(|c| self.has(face, c))
+            };
+            let space = letter.chars().all(char::is_whitespace);
+            let face = before
+                .filter(|&face| space && whole(face))
+                .or_else(|| (0..self.faces.len()).find(|&face| whole(face)));
+            if let Some(face) = face {
+                push(face, letter);
+                before = Some(face);
+                continue;
+            }
+            for ch in letter.chars() {
+                if let Some(face) = self.resolve(ch) {
+                    push(face, ch.encode_utf8(&mut [0; 4]));
+                    before = Some(face);
+                }
+            }
+        }
+        runs
+    }
+
+    /// `text` in the order it is drawn, from the left: Arabic and Hebrew run the other way, the
+    /// digits and Latin words among them do not. Each part says whether it reads from the right.
+    fn drawn_order(&self, text: &str) -> Vec<(usize, String, bool)> {
+        let bidi = BidiInfo::new(text, None);
+        let mut parts = Vec::new();
+        for line in &bidi.paragraphs {
+            let (levels, stretches) = bidi.visual_runs(line, line.range.clone());
+            for stretch in stretches {
+                let from_right = levels[stretch.start].is_rtl();
+                let mut runs = self.runs(&text[stretch]);
+                if from_right {
+                    runs.reverse();
+                }
+                parts.extend(runs.into_iter().map(|(face, run)| (face, run, from_right)));
+            }
+        }
+        parts
+    }
+
+    /// Every glyph of `text`, and how wide the line is. Shaped as the app's own text is: letters
+    /// placed one after another put Hindi vowel signs on the wrong side and leave Arabic
+    /// backwards and unjoined.
+    fn layout(&self, text: &str, size: f32, weight: f32, tracking_em: f32) -> (Vec<Placed>, f32) {
+        let mut placed = Vec::new();
+        let mut cursor = 0.0_f32;
+        for (index, run, from_right) in self.drawn_order(text) {
+            let face = &self.faces[index];
+            let units = f32::from(face.head().map_or(1000, |head| head.units_per_em()));
+            let scale = size / units;
+            let instance = harfrust::ShaperInstance::from_variations(face, [("wght", weight)]);
+            let data = harfrust::ShaperData::new(face);
+            let shaper = data.shaper(face).instance(Some(&instance)).build();
+            let mut buffer = harfrust::UnicodeBuffer::new();
+            buffer.push_str(&run);
+            buffer.set_direction(if from_right {
+                harfrust::Direction::RightToLeft
+            } else {
+                harfrust::Direction::LeftToRight
+            });
+            buffer.guess_segment_properties();
+            let shaped = shaper.shape(buffer, harfrust::ShapeOptions::new());
+            let mut letter = None;
+            for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
+                // Between letters only: a letter's marks move with it, and Arabic letters join.
+                if letter != Some(info.cluster) && !from_right && !placed.is_empty() {
+                    cursor += size * tracking_em;
+                }
+                letter = Some(info.cluster);
+                placed.push(Placed {
+                    face: index,
+                    glyph: GlyphId::new(info.glyph_id),
+                    x: cursor + pos.x_offset as f32 * scale,
+                    y: pos.y_offset as f32 * scale,
+                });
+                cursor += pos.x_advance as f32 * scale;
+            }
+        }
+        (placed, cursor)
     }
 
     fn measure(&self, text: &str, size: f32, weight: f32, tracking_em: f32) -> f32 {
-        let sz = Size::new(size);
-        let tracking = size * tracking_em;
-        let mut cursor = 0.0_f32;
-        let mut count = 0_usize;
-        for ch in text.chars() {
-            let Some((face, gid)) = self.resolve(ch) else {
-                continue;
-            };
-            let loc = face.axes().location([("wght", weight)]);
-            let adv = face
-                .glyph_metrics(sz, &loc)
-                .advance_width(gid)
-                .unwrap_or(0.0);
-            if count > 0 {
-                cursor += tracking;
-            }
-            cursor += adv;
-            count += 1;
-        }
-        cursor
+        self.layout(text, size, weight, tracking_em).1
     }
 
     fn truncate(&self, text: &str, size: f32, weight: f32, tracking_em: f32, max_w: f32) -> String {
         if self.measure(text, size, weight, tracking_em) <= max_w {
             return text.to_owned();
         }
-        let chars: Vec<char> = text.chars().collect();
+        // Cut between letters, never between one and its marks.
+        let cuts: Vec<usize> = text.grapheme_indices(true).map(|(at, _)| at).collect();
+        let cut = |letters: usize| format!("{}…", text[..cuts[letters]].trim_end());
         let mut lo = 0_usize;
-        let mut hi = chars.len();
+        let mut hi = cuts.len() - 1;
         while lo < hi {
             let mid = (lo + hi).div_ceil(2);
-            let mut candidate: String = chars[..mid].iter().collect();
-            candidate.push('…');
-            if self.measure(&candidate, size, weight, tracking_em) <= max_w {
+            if self.measure(&cut(mid), size, weight, tracking_em) <= max_w {
                 lo = mid;
             } else {
                 hi = mid - 1;
             }
         }
-        let mut out: String = chars[..lo].iter().collect();
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-        out
+        cut(lo)
     }
 
     /// Build a single `tiny_skia::Path` for `text` with left edge at x = 0 and baseline at y = 0.
@@ -871,31 +973,20 @@ impl FontStack {
         weight: f32,
         tracking_em: f32,
     ) -> Option<(Path, Rect)> {
-        let sz = Size::new(size);
-        let tracking = size * tracking_em;
         let mut pen = SkiaPen {
             pb: PathBuilder::new(),
             x_off: 0.0,
+            y_off: 0.0,
         };
-        let mut count = 0_usize;
-        for ch in text.chars() {
-            let Some((face, gid)) = self.resolve(ch) else {
-                continue;
-            };
-            if count > 0 {
-                pen.x_off += tracking;
-            }
+        for placed in self.layout(text, size, weight, tracking_em).0 {
+            let face = &self.faces[placed.face];
             let loc = face.axes().location([("wght", weight)]);
-            let adv = face
-                .glyph_metrics(sz, &loc)
-                .advance_width(gid)
-                .unwrap_or(0.0);
-            if let Some(outline) = face.outline_glyphs().get(gid) {
-                let settings = DrawSettings::unhinted(sz, &loc);
+            if let Some(outline) = face.outline_glyphs().get(placed.glyph) {
+                pen.x_off = placed.x;
+                pen.y_off = placed.y;
+                let settings = DrawSettings::unhinted(Size::new(size), &loc);
                 let _ = outline.draw(settings, &mut pen);
             }
-            pen.x_off += adv;
-            count += 1;
         }
         let path = pen.pb.finish()?;
         let bounds = path.bounds();
@@ -913,30 +1004,36 @@ fn first_font(bytes: &'static [u8]) -> Option<FontRef<'static>> {
 struct SkiaPen {
     pb: PathBuilder,
     x_off: f32,
+    y_off: f32,
+}
+
+impl SkiaPen {
+    /// Font outlines count upwards, the picture downwards.
+    fn at(&self, x: f32, y: f32) -> (f32, f32) {
+        (self.x_off + x, -(self.y_off + y))
+    }
 }
 
 impl OutlinePen for SkiaPen {
     fn move_to(&mut self, x: f32, y: f32) {
-        self.pb.move_to(self.x_off + x, -y);
+        let (x, y) = self.at(x, y);
+        self.pb.move_to(x, y);
     }
 
     fn line_to(&mut self, x: f32, y: f32) {
-        self.pb.line_to(self.x_off + x, -y);
+        let (x, y) = self.at(x, y);
+        self.pb.line_to(x, y);
     }
 
     fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
-        self.pb.quad_to(self.x_off + cx0, -cy0, self.x_off + x, -y);
+        let ((cx0, cy0), (x, y)) = (self.at(cx0, cy0), self.at(x, y));
+        self.pb.quad_to(cx0, cy0, x, y);
     }
 
     fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
-        self.pb.cubic_to(
-            self.x_off + cx0,
-            -cy0,
-            self.x_off + cx1,
-            -cy1,
-            self.x_off + x,
-            -y,
-        );
+        let ((cx0, cy0), (cx1, cy1)) = (self.at(cx0, cy0), self.at(cx1, cy1));
+        let (x, y) = self.at(x, y);
+        self.pb.cubic_to(cx0, cy0, cx1, cy1, x, y);
     }
 
     fn close(&mut self) {
@@ -1076,5 +1173,132 @@ mod tests {
             default_filename(StatsRange::All),
             "refryt-wrapped-all-time.png"
         );
+    }
+
+    /// Names in other scripts keep every letter, in one piece where one font has them.
+    #[test]
+    fn a_line_is_cut_only_where_the_font_changes() {
+        let fonts = FontStack::load(&sample(StatsRange::Today));
+        let runs = fonts.runs("Ado and Friends");
+        assert_eq!(runs, [(0, "Ado and Friends".to_owned())]);
+        let (placed, width) = fonts.layout("Ado", 32.0, 700.0, 0.0);
+        assert_eq!(placed.len(), 3);
+        assert!(placed.windows(2).all(|pair| pair[0].x < pair[1].x));
+        assert!(width > placed[2].x);
+    }
+
+    /// An Arabic name reads from the right: its first letter is the last one across. Skipped
+    /// where no font has the script.
+    #[test]
+    fn a_right_to_left_name_is_laid_out_from_the_right() {
+        let name = "عمرو دياب";
+        let mut data = sample(StatsRange::Today);
+        data.top_artists = vec![name.into()];
+        let fonts = FontStack::load(&data);
+        if fonts.resolve('ع').is_none() {
+            return;
+        }
+        let runs = fonts.runs(name);
+        assert_eq!(runs.len(), 1, "the space must not split the name");
+        let alone = |s: &str| fonts.layout(s, 32.0, 400.0, 0.0).0;
+        let whole = alone(name);
+        // The last word is drawn first, so its glyphs lead.
+        let last_word: Vec<GlyphId> = alone("دياب").iter().map(|p| p.glyph).collect();
+        let leading: Vec<GlyphId> = whole
+            .iter()
+            .map(|p| p.glyph)
+            .take(last_word.len())
+            .collect();
+        assert_eq!(leading, last_word);
+    }
+
+    /// A stack with the fonts for `names`, or nothing where one of their letters has none.
+    fn fonts_for(names: &[&str]) -> Option<FontStack> {
+        let mut data = sample(StatsRange::Today);
+        data.top_artists = names.iter().map(|name| (*name).to_owned()).collect();
+        let fonts = FontStack::load(&data);
+        names
+            .iter()
+            .flat_map(|name| name.chars())
+            .all(|c| fonts.resolve(c).is_some())
+            .then_some(fonts)
+    }
+
+    /// The words of a line as they stand from the left, each still spelled as it is read.
+    fn words(fonts: &FontStack, text: &str) -> Vec<String> {
+        fonts
+            .drawn_order(text)
+            .into_iter()
+            .map(|(_, run, _)| run.trim().to_owned())
+            .filter(|run| !run.is_empty())
+            .collect()
+    }
+
+    /// A name in two directions keeps the order it is read in, its spaces, and its numbers.
+    #[test]
+    fn a_name_in_two_directions_keeps_its_order() {
+        let names = ["عربي English", "أول - ثاني", "أغنية ٢٠٢٤", "Song أغنية"];
+        let Some(fonts) = fonts_for(&names) else {
+            return;
+        };
+        assert_eq!(words(&fonts, names[0]), ["English", "عربي"]);
+        assert_eq!(words(&fonts, names[2]), ["٢٠٢٤", "أغنية"]);
+        assert_eq!(words(&fonts, names[3]), ["Song", "أغنية"]);
+        // The dash can come from either font, so the glyphs say where the words went.
+        let glyphs = |s: &str| -> Vec<GlyphId> {
+            let line = fonts.layout(s, 32.0, 400.0, 0.0).0;
+            line.iter().map(|p| p.glyph).collect()
+        };
+        assert!(glyphs(names[1]).starts_with(&glyphs("ثاني")));
+        assert!(glyphs(names[1]).ends_with(&glyphs("أول")));
+
+        let width = |s: &str| fonts.measure(s, 32.0, 400.0, 0.0);
+        let apart = width("عربي") + width("English");
+        assert!(width(names[0]) > apart + 2.0, "the space was lost");
+    }
+
+    /// Too long a name ends in an ellipsis on the side it is read towards, and is cut between
+    /// letters: a Hindi vowel sign is never left without its consonant, or the other way round.
+    #[test]
+    fn a_long_name_is_cut_between_letters() {
+        let hindi = "नमस्ते दुनिया";
+        if let Some(fonts) = fonts_for(&[hindi]) {
+            let starts: Vec<usize> = hindi.grapheme_indices(true).map(|(at, _)| at).collect();
+            let whole = fonts.measure(hindi, 32.0, 700.0, -0.01);
+            for step in 1..20 {
+                let room = whole * step as f32 / 20.0;
+                let cut = fonts.truncate(hindi, 32.0, 700.0, -0.01, room);
+                let kept = cut.strip_suffix('…').expect("an ellipsis");
+                assert!(hindi.starts_with(kept));
+                assert!(
+                    starts.contains(&kept.len()) || hindi[kept.len()..].starts_with(' '),
+                    "cut inside a letter: {cut}"
+                );
+            }
+        }
+        let arabic = "عمرو دياب";
+        if let Some(fonts) = fonts_for(&[arabic]) {
+            let room = fonts.measure(arabic, 32.0, 700.0, 0.0) * 0.8;
+            let cut = fonts.truncate(arabic, 32.0, 700.0, 0.0, room);
+            assert!(cut.ends_with('…'));
+            assert_eq!(words(&fonts, &cut)[0], "…");
+        }
+        let fonts = FontStack::load(&sample(StatsRange::Today));
+        assert_eq!(fonts.truncate("Ado", 32.0, 700.0, 0.0, 1.0), "…");
+        assert_eq!(fonts.truncate("", 32.0, 700.0, 0.0, 1.0), "");
+    }
+
+    /// Joined letters stay joined, and marks stay on their letter, whatever the tracking.
+    #[test]
+    fn tracking_goes_between_letters_only() {
+        let names = ["عمرو", "कि"];
+        let Some(fonts) = fonts_for(&names) else {
+            return;
+        };
+        for name in names {
+            let width = |tracking| fonts.measure(name, 32.0, 400.0, tracking);
+            assert!((width(-0.1) - width(0.0)).abs() < 0.01, "{name}");
+        }
+        assert!(fonts.measure("Ado", 32.0, 400.0, -0.1) < fonts.measure("Ado", 32.0, 400.0, 0.0));
     }
 }

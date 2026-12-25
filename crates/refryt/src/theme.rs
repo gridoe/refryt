@@ -625,6 +625,17 @@ pub(crate) fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// Every family the app draws text with, for a font that has to reach all of them.
+pub(crate) fn text_families() -> [egui::FontFamily; 5] {
+    [
+        egui::FontFamily::Proportional,
+        egui::FontFamily::Monospace,
+        FAMILY_MEDIUM.clone(),
+        FAMILY_SEMIBOLD.clone(),
+        FAMILY_BOLD.clone(),
+    ]
+}
+
 /// Every system CJK face worth registering, one per script, in fallback order.
 ///
 /// Linux carries a single super-TTC that covers Japanese, Korean and Chinese, so one entry does
@@ -694,9 +705,11 @@ pub(crate) fn system_cjk_fonts() -> &'static [(&'static str, &'static [u8])] {
                 ],
             ),
         ];
-        // Fedora and Arch keep Noto under `opentype/noto`, Debian and KDE under `noto-cjk`; the
-        // Regular weight is preferred so titles match the UI's own voice, and the DemiLight
-        // commonly-installed variant fills in where it does not exist.
+        // Arch keeps Noto under `noto-cjk`, Debian under `opentype/noto`, and a Flatpak finds
+        // both under `/run/host/fonts`. The Regular weight is preferred so titles match the
+        // UI's own voice, and the DemiLight commonly-installed variant fills in where it does
+        // not exist. A font kept anywhere else (Fedora's is a variable one of its own) is found
+        // by `script_fonts` when the first title needs it.
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         const GROUPS: &[(&str, &[&str])] = &[(
             "system-cjk",
@@ -706,6 +719,8 @@ pub(crate) fn system_cjk_fonts() -> &'static [(&'static str, &'static [u8])] {
                 "/usr/share/fonts/noto-cjk/NotoSansCJK-DemiLight.ttc",
                 "/usr/share/fonts/opentype/noto/NotoSansCJK-DemiLight.ttc",
                 "/usr/share/fonts/noto-cjk/NotoSansCJK.ttc",
+                "/run/host/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/run/host/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
             ],
         )];
 
@@ -723,13 +738,32 @@ pub(crate) fn system_cjk_fonts() -> &'static [(&'static str, &'static [u8])] {
 /// Map a font file and leak the mapping — see [`system_cjk_fonts`] for why a map, and why
 /// leaking is the lifetime epaint wants: `&'static [u8]` has to outlive every glyph lookup
 /// egui makes, i.e. the whole process, which is exactly what a leak gives it.
-fn mapped_font(path: &str) -> Option<&'static [u8]> {
+pub(crate) fn mapped_font(path: impl AsRef<std::path::Path>) -> Option<&'static [u8]> {
+    mapped_font_with(path.as_ref(), |_| Some(())).map(|(bytes, ())| bytes)
+}
+
+/// The same for a font that has to pass `check` first: one that does not is unmapped again. A
+/// file is mapped once however often it is asked for, so its address says which font it is.
+pub(crate) fn mapped_font_with<T>(
+    path: &std::path::Path,
+    check: impl FnOnce(&[u8]) -> Option<T>,
+) -> Option<(&'static [u8], T)> {
+    static KEPT: std::sync::Mutex<Vec<(std::path::PathBuf, &'static [u8])>> =
+        std::sync::Mutex::new(Vec::new());
+
+    let mut kept = KEPT.lock().ok()?;
+    if let Some(&(_, bytes)) = kept.iter().find(|(known, _)| known == path) {
+        return check(bytes).map(|checked| (bytes, checked));
+    }
     let file = std::fs::File::open(path).ok()?;
     // SAFETY: as in `emoji::load_font` — a font file replaced under a running process is seen
     // as changed bytes; skrifa bounds-checks every read and a bad parse yields fallback boxes,
     // never UB.
     let map = (unsafe { memmap2::Mmap::map(&file) }).ok()?;
-    Some(&**Box::leak(Box::new(map)))
+    let checked = check(&map)?;
+    let bytes: &'static [u8] = Box::leak(Box::new(map));
+    kept.push((path.to_owned(), bytes));
+    Some((bytes, checked))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -739,6 +773,7 @@ fn mapped_font(path: &str) -> Option<&'static [u8]> {
 /// Install fonts, icons and image loaders. Call once at startup.
 pub fn install(ctx: &egui::Context) {
     install_fonts(ctx);
+    ctx.add_plugin(crate::script_fonts::ScriptFonts::default());
     crate::icons::register(ctx);
     egui_extras::install_image_loaders(ctx);
     // egui's native default is 40px per wheel line, which makes long lists scroll slowly. It is
