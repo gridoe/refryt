@@ -56,11 +56,18 @@ fn main() -> eframe::Result {
     // measures an app that has actually loaded something.
     // Start on a named page. `--page search` is a page that fetches nothing, which is how the
     // perf script measures the app's floor now that the default launch loads the home feed.
-    let page = args
+    let page_arg = args
         .iter()
         .position(|a| a == "--page")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|p| app::Route::parse(p));
+        .and_then(|i| args.get(i + 1));
+    // The `local…` pages (`app::local_page`) are the Library page with its Local tab chosen,
+    // which is a tab rather than a route of its own.
+    let local_page = page_arg.and_then(|p| app::local_page(p));
+    let page = if local_page.is_some() {
+        Some(app::Route::Library)
+    } else {
+        page_arg.and_then(|p| app::Route::parse(p))
+    };
 
     let stats = args.iter().any(|a| a == "--stats");
     // `--autoscroll-max <pt>` stops there, so a screenshot can land on the end of a page: an
@@ -309,6 +316,7 @@ fn main() -> eframe::Result {
                         stats_after,
                         screenshot: screenshot.clone(),
                         page: page.clone(),
+                        local_page: local_page.clone(),
                         autoscroll,
                         autoscroll_max,
                         queue,

@@ -273,9 +273,6 @@ fn sort_progress(app: &App, ui: &egui::Ui, anchor: egui::Pos2) -> f32 {
         .right()
 }
 
-/// Where the search's right edge sits, in from the card's: under the clock over the durations.
-const SEARCH_INSET: f32 = 11.0;
-
 fn header(app: &mut App, ui: &mut egui::Ui) {
     let signed_in = app.signed_in();
     let shuffled = app.q.is_shuffled();
@@ -424,6 +421,7 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
                                 .then_some(pl.id.as_str()),
                             save_as_new: None,
                             tracks_pending: None,
+                            rescan: false,
                         },
                     )
                 })
@@ -480,9 +478,15 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
     }
     if let Some(anchor) = out.controls_end {
         let used = sort_progress(app, ui, anchor);
-        let right = ui.max_rect().right() - SEARCH_INSET;
-        app.playlist_search
-            .show(ui, &app.palette, right, anchor.y, right - used - 12.0);
+        let right = ui.max_rect().right() - crate::ui::playlist_search::INSET;
+        app.playlist_search.show(
+            ui,
+            &app.palette,
+            right,
+            anchor.y,
+            right - used - 12.0,
+            "Search in playlist",
+        );
     }
     if out.save
         && let Some(write) = write

@@ -923,20 +923,29 @@ fn local_music(app: &mut App, ui: &mut egui::Ui) {
             },
         );
     });
+    let ctx = ui.ctx().clone();
     if let Some(i) = removed {
         folders.remove(i);
+        app.update_settings(&ctx, |s| {
+            s.local_folders = folders;
+        });
     }
-    if add && let Some(dir) = rfd::FileDialog::new().pick_folder() {
-        let path = dir.to_string_lossy().into_owned();
-        if !folders.contains(&path) {
-            folders.push(path);
-        }
+    if add {
+        add_local_folder(app, &ctx);
     }
+}
 
-    let ctx = ui.ctx().clone();
-    app.update_settings(&ctx, |s| {
-        s.local_folders = folders;
-    });
+/// Ask for a folder and add it to the ones scanned, which starts a rescan. The Local tab's own
+/// "Add folder" comes here too, so both add a folder the same way.
+pub(crate) fn add_local_folder(app: &mut App, ctx: &egui::Context) {
+    let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+        return;
+    };
+    let path = dir.to_string_lossy().into_owned();
+    if app.settings.local_folders.contains(&path) {
+        return;
+    }
+    app.update_settings(ctx, |s| s.local_folders.push(path));
 }
 
 fn system(app: &mut App, ui: &mut egui::Ui) {

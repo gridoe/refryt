@@ -3544,6 +3544,8 @@ pub struct PageMenu<'a> {
     /// will have once they land, so it opens complete; an item picked before then is reported
     /// as [`super::ui::RowAction::PageWhenLoaded`] and done when they arrive.
     pub(crate) tracks_pending: Option<super::ui::PageKind>,
+    /// Offers "Rescan folders": the Local tab, whose songs are only as fresh as the last scan.
+    pub rescan: bool,
 }
 
 /// A page header's ••• menu, reporting the choice.
@@ -3787,7 +3789,17 @@ pub(crate) fn page_menu(
             }
 
             // Changing it.
-            groups.start(mui, palette, menu.manage || menu.remove_from_library);
+            groups.start(
+                mui,
+                palette,
+                menu.manage || menu.remove_from_library || menu.rescan,
+            );
+            if menu.rescan
+                && menu_item(mui, palette, Icon::RefreshCw, "Rescan folders", None).clicked()
+            {
+                choice = Some(RowAction::RescanLocal);
+                mui.close();
+            }
             if menu.manage {
                 if menu_item(mui, palette, Icon::Pencil, "Edit playlist", None).clicked() {
                     choice = Some(RowAction::EditPlaylist(menu.page_id.to_owned()));
@@ -4028,40 +4040,7 @@ pub fn art_card(
         paint_art(ui, palette, art, texture, shape);
         // Circles are people — an artist has no single thing to play, so no play button.
         if shape != ArtShape::Circle {
-            // Loading, the corner button stays up whether hovered or not, ringed like the
-            // player bar's — the card you pressed says it heard you.
-            let loading = playing && track_loading(ui.ctx());
-            let button = Rect::from_center_size(
-                art.right_bottom() - vec2(17.0 + 8.0, 17.0 + 8.0),
-                vec2(34.0, 34.0),
-            );
-            play_overlay(
-                ui,
-                palette,
-                art,
-                if loading { 1.0 } else { t },
-                true,
-                playing,
-                button,
-            );
-            if loading {
-                let centre = art.right_bottom() - vec2(17.0 + 8.0, 17.0 + 8.0);
-                paint_spinner(ui, centre, 17.0 + 3.0, 2.0, palette.accent);
-            }
-            // A separate hit region over just the button, sized at its full (settled) diameter
-            // regardless of the fade's current progress — a click only ever lands once it is
-            // basically visible anyway, and a fixed target beats one that moves under the
-            // pointer mid-animation. Independent of `response`'s own click below: the caller
-            // checks this first and treats it as authoritative, the same way a row's title link
-            // wins over the row's own click, so clicking the button plays instead of opening
-            // the page while clicking anywhere else on the card still does.
-            if t > 0.01 {
-                let centre = art.right_bottom() - vec2(25.0, 25.0);
-                let hit = Rect::from_center_size(centre, vec2(34.0, 34.0));
-                play = ui
-                    .interact(hit, response.id.with("play"), Sense::click())
-                    .clicked();
-            }
+            play = card_play_corner(ui, palette, art, &response, t, playing);
         }
         if response.contains_pointer() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -4107,33 +4086,135 @@ pub fn art_card(
     }
 }
 
-/// A folder card for the Local tab's file-explorer-style browser — always a plain folder
-/// glyph (a folder has no cover to fetch), its name, and how many tracks sit inside it,
-/// recursively. Left click opens it; right click offers `menu`, built by the caller from
-/// [`PageMenu`] with `context_only: true` — the same right-click contract the sidebar rail's
-/// own playlist rows use, so "Save as playlist" plus the ordinary shuffle/queue/save controls
-/// are available without opening the folder first.
+/// The play button in a card's bottom-right corner, faded in by the hover `t`. Returns whether
+/// it was clicked.
+fn card_play_corner(
+    ui: &Ui,
+    palette: &Palette,
+    art: Rect,
+    response: &egui::Response,
+    t: f32,
+    playing: bool,
+) -> bool {
+    // Loading, the corner button stays up whether hovered or not, ringed like the player
+    // bar's — the card you pressed says it heard you.
+    let loading = playing && track_loading(ui.ctx());
+    let centre = art.right_bottom() - vec2(17.0 + 8.0, 17.0 + 8.0);
+    let button = Rect::from_center_size(centre, vec2(34.0, 34.0));
+    play_overlay(
+        ui,
+        palette,
+        art,
+        if loading { 1.0 } else { t },
+        true,
+        playing,
+        button,
+    );
+    if loading {
+        paint_spinner(ui, centre, 17.0 + 3.0, 2.0, palette.accent);
+    }
+    // A separate hit region over just the button, sized at its full (settled) diameter
+    // regardless of the fade's current progress — a click only ever lands once it is basically
+    // visible anyway, and a fixed target beats one that moves under the pointer mid-animation.
+    // Independent of the card's own click: the caller checks this first and treats it as
+    // authoritative, the same way a row's title link wins over the row's own click, so clicking
+    // the button plays instead of opening the page while clicking anywhere else on the card
+    // still does.
+    t > 0.01
+        && ui
+            .interact(button, response.id.with("play"), Sense::click())
+            .clicked()
+}
+
+/// Four covers in a 2×2 tile, rounded only at the outer corners so the four read as one cover.
+/// A cover still loading leaves its quarter on the placeholder.
+pub fn paint_tiles(
+    ui: &Ui,
+    palette: &Palette,
+    rect: Rect,
+    covers: [Option<&egui::TextureHandle>; 4],
+) {
+    let r = ArtShape::Square.radius(rect).nw;
+    let half = rect.size() / 2.0;
+    ui.painter().rect_filled(
+        rect,
+        ArtShape::Square.radius(rect),
+        palette.glass(palette.surface),
+    );
+    for (i, tex) in covers.into_iter().enumerate() {
+        let quarter = Rect::from_min_size(
+            rect.min + vec2((i % 2) as f32 * half.x, (i / 2) as f32 * half.y),
+            half,
+        );
+        let mut corner = egui::CornerRadius::ZERO;
+        match i {
+            0 => corner.nw = r,
+            1 => corner.ne = r,
+            2 => corner.sw = r,
+            _ => corner.se = r,
+        }
+        if let Some(tex) = tex {
+            egui::Image::new(tex)
+                .corner_radius(corner)
+                .paint_at(ui, quarter);
+        }
+    }
+}
+
+/// A folder with no cover inside: the folder glyph on the empty-art fill.
+pub fn paint_folder_art(ui: &Ui, palette: &Palette, rect: Rect) {
+    ui.painter().rect_filled(
+        rect,
+        ArtShape::Square.radius(rect),
+        palette.glass(palette.surface),
+    );
+    let g = rect.width() * 0.4;
+    Icon::Folder
+        .image(palette.dim, g)
+        .paint_at(ui, Rect::from_center_size(rect.center(), vec2(g, g)));
+}
+
+/// What a [`folder_card`] shows for its cover.
+pub enum FolderArt<'a> {
+    /// Nothing inside has a cover: the folder glyph.
+    Glyph,
+    /// One cover, loaded or still on its way.
+    One(Option<&'a egui::TextureHandle>),
+    /// Four covers from four different albums, tiled.
+    Tiles([Option<&'a egui::TextureHandle>; 4]),
+}
+
+/// A card for the Local tab: a folder or an album of local files, with the art inside it — one
+/// cover, four tiled, or the folder glyph where nothing inside has one — its name, and a line
+/// under it. Left click opens it and the corner button plays it, as on any album card; right
+/// click offers `menu`, built by the caller from [`PageMenu`] with `context_only: true` — the
+/// same right-click contract the sidebar rail's own playlist rows use, so "Save as playlist"
+/// plus the ordinary shuffle/queue/save controls are there without opening it first.
 ///
-/// A sibling to [`art_card`] rather than a texture-carrying case of it — there is no thumbnail
-/// concept for a folder, so this skips straight to painting the glyph, and skips the play
-/// overlay `art_card` always draws: a folder isn't itself playable by clicking its cover, only
-/// through the menu's own Shuffle/Play controls.
+/// A sibling to [`art_card`] rather than a case of it: its menu is a page's, not a release
+/// card's, and its art may be four covers rather than one.
+#[allow(clippy::too_many_arguments)]
 pub fn folder_card(
     ui: &mut Ui,
     palette: &Palette,
     width: f32,
     name: &str,
-    track_count: usize,
+    subtitle: &str,
+    art: FolderArt<'_>,
+    playing: bool,
     menu: PageMenu<'_>,
 ) -> CardClick {
     let shape = ArtShape::Square;
     let size = card_size(width, shape);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let mut play = false;
+    let mut cut = false;
 
     if ui.is_rect_visible(rect) {
-        let art = card_art(rect, width, shape);
-        let radius = card_radius(art);
-        let t = lit(ui, &response);
+        let art_rect = card_art(rect, width, shape);
+        let radius = card_radius(art_rect);
+        // Geometric, as on `art_card`: the play button's own hit region would steal the hover.
+        let t = fade(ui, response.id.with("lit"), response.contains_pointer());
         if t > 0.001 {
             ui.painter().add(egui::epaint::RectShape::filled(
                 rect,
@@ -4141,37 +4222,46 @@ pub fn folder_card(
                 palette.glass_state(palette.surface_hover, t),
             ));
         }
-        ui.painter()
-            .rect_filled(art, shape.radius(art), palette.glass(palette.surface));
-        let g = art.width() * 0.5;
-        Icon::Folder
-            .image(palette.dim, g)
-            .paint_at(ui, Rect::from_center_size(art.center(), vec2(g, g)));
-        if response.hovered() {
+        match art {
+            FolderArt::Glyph => paint_folder_art(ui, palette, art_rect),
+            FolderArt::One(texture) => paint_art(ui, palette, art_rect, texture, shape),
+            FolderArt::Tiles(covers) => paint_tiles(ui, palette, art_rect, covers),
+        }
+        play = card_play_corner(ui, palette, art_rect, &response, t, playing);
+        if response.contains_pointer() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
         let label_w = width - 16.0;
+        let shown_name = truncate_to(ui, name, theme::medium(13.0), label_w);
+        let shown_subtitle = truncate_to(ui, subtitle, theme::regular(12.0), label_w);
+        cut = matches!(shown_name, std::borrow::Cow::Owned(_))
+            || matches!(shown_subtitle, std::borrow::Cow::Owned(_));
         crate::emoji::paint_line(
             ui,
-            art.left_bottom() + vec2(0.0, 14.0),
-            &truncate_to(ui, name, theme::medium(13.0), label_w),
+            art_rect.left_bottom() + vec2(0.0, 14.0),
+            &shown_name,
             theme::medium(13.0),
             palette.text,
         );
-        let subtitle = format!("{track_count} tracks");
         crate::emoji::paint_line(
             ui,
-            art.left_bottom() + vec2(0.0, 28.0),
-            &truncate_to(ui, &subtitle, theme::regular(12.0), label_w),
+            art_rect.left_bottom() + vec2(0.0, 28.0),
+            &shown_subtitle,
             theme::regular(12.0),
             palette.secondary,
         );
     }
+    // Either line cut short: the whole of both under the pointer.
+    let response = if cut {
+        response.hint(format!("{name}\n{subtitle}"))
+    } else {
+        response
+    };
     let action = page_menu(ui, palette, &response, menu);
     CardClick {
         response,
-        play: false,
+        play,
         action,
     }
 }
@@ -4327,6 +4417,7 @@ fn card_menu(
                 radio_id: menu.radio_id,
                 save_as_new: None,
                 tracks_pending: menu.tracks_pending,
+                rescan: false,
             },
         ),
     }
@@ -6847,6 +6938,7 @@ mod tests {
                         radio_id: None,
                         save_as_new: None,
                         tracks_pending: None,
+                        rescan: false,
                     },
                 );
             })

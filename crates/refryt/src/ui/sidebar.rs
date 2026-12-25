@@ -314,6 +314,7 @@ fn rail_list(app: &mut App, ui: &mut egui::Ui, rail: bool, card: egui::Rect) {
                         // The songs a right-click has only just asked for: the menu opens
                         // complete, and an item picked before they land waits for them.
                         tracks_pending: cached.is_none().then_some(crate::ui::PageKind::Playlist),
+                        rescan: false,
                     },
                 ) {
                     menu_action = Some(action);

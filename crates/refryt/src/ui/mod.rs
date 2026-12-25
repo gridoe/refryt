@@ -15,6 +15,7 @@ pub mod home;
 pub mod home_order;
 pub mod library;
 pub mod listening;
+pub mod local;
 pub mod lyrics;
 pub mod lyrics_sources;
 pub mod mood;
@@ -481,6 +482,8 @@ pub(crate) enum RowAction {
         title: String,
         video_ids: Vec<String>,
     },
+    /// Read the Local tab's folders again.
+    RescanLocal,
     /// Flip an album or playlist header's library membership. `album` picks the page;
     /// `in_library` is the state being asked for, so a refusal reverts to `!in_library`.
     PageLibrary {
@@ -2593,27 +2596,84 @@ pub(crate) fn page_header(
     }
     // Play, Save, ••• on their own row under the art, at the content's left edge, as the
     // reference lays them out: the text beside the cover stays one caption, and the row never
-    // has to squeeze into a text column the queue panel narrowed. The rect is the Play
-    // button's own height plus its 1pt of air, so a bigger button grows the row.
-    let control_h = h.play_size.map_or(46.0, |size| size + 2.0);
-    let controls_rect = egui::Rect::from_min_size(
+    // has to squeeze into a text column the queue panel narrowed.
+    let row = header_controls(
+        ui,
+        palette,
         egui::pos2(art_rect.left(), art_rect.bottom().max(text_bottom) + 16.0),
-        egui::vec2(available - 8.0, control_h),
+        available - 8.0,
+        HeaderButtons {
+            play_size: h.play_size,
+            playing: h.playing,
+            shuffle: h.shuffle,
+            save_in_library: h.save_in_library,
+            sort: h.sort,
+            dots: h.dots,
+        },
     );
+    outcome.play = row.play;
+    outcome.shuffle = row.shuffle;
+    outcome.save = row.save;
+    outcome.sort = row.sort;
+    outcome.dots = row.dots;
+    outcome.controls_end = Some(row.end);
+    outcome.art_bottom = outcome.art_bottom.max(row.rect.bottom() + 6.0);
+    outcome
+}
+
+/// The buttons of a header's control row: what [`page_header`] draws under the art, and what a
+/// page with no art of its own (the Local tab's top level) draws as its whole header.
+pub(crate) struct HeaderButtons {
+    /// Play button diameter. `None` draws no Play.
+    pub play_size: Option<f32>,
+    pub playing: bool,
+    pub shuffle: Option<bool>,
+    pub save_in_library: Option<bool>,
+    pub sort: Option<crate::icons::Icon>,
+    pub dots: bool,
+}
+
+/// What [`header_controls`] reports.
+pub(crate) struct ControlsOutcome {
+    pub play: bool,
+    pub shuffle: bool,
+    pub save: bool,
+    pub sort: Option<egui::Response>,
+    pub dots: Option<egui::Response>,
+    /// Just past the last button, vertically centred on the row.
+    pub end: egui::Pos2,
+    /// The row's own rect.
+    pub rect: egui::Rect,
+}
+
+/// Play, shuffle, Save, sort and ••• in a row starting at `top_left`, painted in place like the
+/// header around it: the caller reserves the row's height itself.
+pub(crate) fn header_controls(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    top_left: egui::Pos2,
+    width: f32,
+    h: HeaderButtons,
+) -> ControlsOutcome {
+    // The Play button's own height plus its 1pt of air, so a bigger button grows the row.
+    let control_h = h.play_size.map_or(46.0, |size| size + 2.0);
+    let controls_rect = egui::Rect::from_min_size(top_left, egui::vec2(width, control_h));
     let mut controls = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(controls_rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
+    let mut play = false;
     if let Some(size) = h.play_size
         && widgets::play_button(&mut controls, palette, h.playing, size).clicked()
     {
-        outcome.play = true;
+        play = true;
     }
+    let mut shuffle = false;
     if let Some(on) = h.shuffle {
         use widgets::Hint as _;
         controls.add_space(SHUFFLE_GAP);
-        outcome.shuffle = widgets::icon_button(
+        shuffle = widgets::icon_button(
             &mut controls,
             palette,
             crate::icons::Icon::Shuffle,
@@ -2629,6 +2689,7 @@ pub(crate) fn page_header(
     } else {
         controls.add_space(12.0);
     }
+    let mut save = false;
     if let Some(in_library) = h.save_in_library {
         if widgets::chip(
             &mut controls,
@@ -2638,11 +2699,11 @@ pub(crate) fn page_header(
         )
         .clicked()
         {
-            outcome.save = true;
+            save = true;
         }
         controls.add_space(6.0);
     }
-    outcome.sort = h
+    let sort = h
         .sort
         .map(|icon| widgets::icon_button(&mut controls, palette, icon, SHUFFLE_PT, false));
     // The ••• is the page's own menu trigger and is only drawn where the page has one to hang
@@ -2656,11 +2717,16 @@ pub(crate) fn page_header(
             false,
         )
     });
-    outcome.controls_end = Some(controls.min_rect().right_center());
-    drop(controls);
-    outcome.dots = dots;
-    outcome.art_bottom = outcome.art_bottom.max(controls_rect.bottom() + 6.0);
-    outcome
+    let end = controls.min_rect().right_center();
+    ControlsOutcome {
+        play,
+        shuffle,
+        save,
+        sort,
+        dots,
+        end,
+        rect: controls_rect,
+    }
 }
 
 /// What a detail page's header will hold, for its placeholder: which lines the real header
@@ -3593,6 +3659,70 @@ pub(crate) fn section(ui: &mut egui::Ui, palette: &theme::Palette, name: &str) {
     ui.add_space(8.0);
 }
 
+/// The covers for the header: up to four from different albums, in list order. Four make the
+/// tiled cover; fewer, and the first stands alone. Told apart by album *name* with any edition
+/// in brackets dropped, not by image: "Kiss Land" and "Kiss Land (Deluxe)" are two links to
+/// what reads as the same cover twice.
+pub(crate) fn covers(tracks: &[crate::model::Track]) -> Vec<std::sync::Arc<str>> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out: Vec<std::sync::Arc<str>> = Vec::new();
+    for t in tracks {
+        let Some(url) = &t.thumbnail else {
+            continue;
+        };
+        let key = match t.album.as_deref() {
+            Some(album) => album
+                .split(['(', '['])
+                .next()
+                .unwrap_or(album)
+                .trim()
+                .to_lowercase(),
+            None => url.to_string(),
+        };
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        out.push(std::sync::Arc::clone(url));
+        if out.len() == 4 {
+            break;
+        }
+    }
+    out
+}
+
+/// "7 hours, 12 minutes" / "36 minutes" — the playlist header's own wording for a length.
+pub(crate) fn total_length(tracks: &[crate::model::Track]) -> Option<String> {
+    let secs: u64 = tracks.iter().filter_map(|t| t.duration).sum();
+    if secs == 0 {
+        return None;
+    }
+    let (hours, minutes) = (secs / 3600, (secs % 3600) / 60);
+    let plural = |n: u64, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+    Some(match (hours, minutes) {
+        (0, m) => plural(m.max(1), "minute"),
+        (h, 0) => plural(h, "hour"),
+        (h, m) => format!("{}, {}", plural(h, "hour"), plural(m, "minute")),
+    })
+}
+
+/// [`covers`] in a 2×2 tile over a header's art, fetched at a quarter's size.
+pub(crate) fn paint_tiled_cover(
+    ui: &egui::Ui,
+    images: &mut Images,
+    palette: &theme::Palette,
+    backend: &Backend,
+    rect: egui::Rect,
+    covers: &[std::sync::Arc<str>],
+) {
+    let quarter = rect.width() / 2.0;
+    let mut tiles = [None, None, None, None];
+    for (slot, url) in tiles.iter_mut().zip(covers) {
+        *slot = art_texture(images, backend, ui.ctx(), Some(url), quarter).cloned();
+    }
+    widgets::paint_tiles(ui, palette, rect, tiles.each_ref().map(Option::as_ref));
+}
+
 /// A grid of cards laid out with `horizontal_wrapped`, skipping the art fetch for cards that are
 /// scrolled out of view. Grids hold far fewer items than track lists, so they are not virtualised
 /// — but an off-screen card must still not cost a network request.
@@ -3847,8 +3977,9 @@ pub(crate) mod tips {
         format!("Shuffle: {} ({}+S)", if on { "on" } else { "off" }, ctrl())
     }
 
-    pub(crate) fn search_in_playlist() -> String {
-        format!("Search in playlist ({}+F)", ctrl())
+    /// A search field's tooltip: what it searches, and the key that opens it.
+    pub(crate) fn with_find_key(hint: &str) -> String {
+        format!("{hint} ({}+F)", ctrl())
     }
 
     pub(crate) fn repeat(mode: RepeatMode) -> String {

@@ -10,6 +10,8 @@ use crate::widgets::{self, Hint as _};
 const OPEN_SECS: f32 = 0.15;
 /// The open field's width, where the row has room for it.
 const WIDTH: f32 = 220.0;
+/// Where the search's right edge sits, in from the card's: under the clock over the durations.
+pub(crate) const INSET: f32 = 11.0;
 /// The magnifier's button, which the field grows out of.
 pub(crate) const BUTTON: f32 = 32.0;
 const HEIGHT: f32 = 32.0;
@@ -55,6 +57,16 @@ impl Search {
         Some(&self.found)
     }
 
+    /// The query as matched: trimmed and lowercase. `None` with no query.
+    pub(crate) fn needle(&self) -> Option<String> {
+        self.filtering().then(|| self.query.trim().to_lowercase())
+    }
+
+    /// Empty the field and shut it, as when the list it searched is left.
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     /// Open the field with the caret in it, and what it holds selected.
     pub(crate) fn focus(&mut self) {
         self.open = true;
@@ -67,7 +79,7 @@ impl Search {
     }
 
     /// Draw the magnifier, or the field it has grown into, with its right edge at `right` and no
-    /// wider than `room`.
+    /// wider than `room`. `hint` names what is searched: "Search in playlist".
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -75,6 +87,7 @@ impl Search {
         right: f32,
         centre_y: f32,
         room: f32,
+        hint: &str,
     ) {
         let id = ui.id().with("playlist-search");
         let field_id = id.with("field");
@@ -107,7 +120,7 @@ impl Search {
             );
             let mut button = ui.new_child(egui::UiBuilder::new().max_rect(rect));
             if widgets::icon_button(&mut button, palette, Icon::Search, BUTTON - 14.0, false)
-                .hint(crate::ui::tips::search_in_playlist())
+                .hint(crate::ui::tips::with_find_key(hint))
                 .clicked()
             {
                 self.open = true;
@@ -157,7 +170,7 @@ impl Search {
         let response = field.add(
             egui::TextEdit::singleline(&mut self.query)
                 .id(field_id)
-                .hint_text(egui::RichText::new("Search in playlist").color(palette.dim))
+                .hint_text(egui::RichText::new(hint).color(palette.dim))
                 .text_color(palette.text)
                 .desired_width(text.width().max(0.0))
                 .frame(egui::Frame::NONE)
@@ -288,7 +301,9 @@ mod tests {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
-                search.borrow_mut().show(ui, &palette, 500.0, 40.0, 300.0);
+                search
+                    .borrow_mut()
+                    .show(ui, &palette, 500.0, 40.0, 300.0, "Search in playlist");
             });
             out.textures_delta.clear();
         };

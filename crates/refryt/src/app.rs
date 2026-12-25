@@ -78,19 +78,6 @@ fn playing_repaint_after(t: PlayingTick) -> Duration {
 /// presses walk backwards, while past it the press returns to the top of the current track.
 /// The convention the streaming apps use, so a press never loses the track being listened to.
 const PREVIOUS_RESTART_AFTER: Duration = Duration::from_secs(2);
-/// Every local track's folder-path segments paired with its position in `App::local_tracks` —
-/// `ui::library::local_entries`'s return shape.
-pub(crate) type LocalEntries = Vec<(Vec<String>, usize)>;
-
-/// A [`crate::ui::library::LocalView`] and what it was derived from: the scan generation, the
-/// configured folders and the folder open in the Local tab.
-pub(crate) struct LocalViewCache {
-    pub(crate) generation: u64,
-    pub(crate) folders: Vec<String>,
-    pub(crate) path: Vec<String>,
-    pub(crate) view: std::sync::Arc<crate::ui::library::LocalView>,
-}
-
 /// How long the startup splash may hold the shell back, counted from process start. Generous
 /// against a slow session check and a slow first feed, but a hard stop for the one case neither
 /// has a timeout for: a request that simply never answers would otherwise leave the splash — or
@@ -704,6 +691,27 @@ impl Route {
     }
 }
 
+/// Where a `--page local…` argument opens the Local tab: `local` and `local:<folder>` browse
+/// folders, there inside that folder of the library (`Radiohead/In Rainbows`); `local-songs` is
+/// the list of every song; `local-albums` the albums, and `local-albums:<folder>` the album
+/// tagged with that folder's own name in it. `None` for any other page.
+pub fn local_page(arg: &str) -> Option<crate::ui::local::Start> {
+    use crate::ui::local::Mode;
+    let (kind, rest) = arg.split_once(':').unwrap_or((arg, ""));
+    let mode = match kind {
+        "local" => Mode::Folders,
+        "local-albums" => Mode::Albums,
+        "local-songs" => Mode::Songs,
+        _ => return None,
+    };
+    let path = rest
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    Some(crate::ui::local::Start { mode, path })
+}
+
 /// Which section the Library page shows.
 ///
 /// All four come from `App::library`, which one fetch already fills, so switching costs no
@@ -1059,6 +1067,9 @@ pub struct Options {
     pub screenshot: Option<(std::path::PathBuf, ShotWhen)>,
     /// Start on a named page, overriding the default of Home.
     pub page: Option<Route>,
+    /// `--page local…`: open Library on its Local tab, there (see [`local_page`]). A test aid,
+    /// so the tab can be screenshotted.
+    pub local_page: Option<crate::ui::local::Start>,
     /// Scroll the current page steadily downward. A test aid: paging is driven by the viewport
     /// reaching the end of a list, and there is no way to reproduce that from the outside on
     /// Wayland.
@@ -1941,16 +1952,24 @@ pub struct App {
     /// Every track found under `settings.local_folders` by the last full rescan — there is no
     /// incremental update, a changed folder list just rescans everything again.
     pub(crate) local_tracks: Vec<crate::model::Track>,
-    /// Bumped whenever `local_tracks` is replaced, so `ui::library::local_view` can cache what
-    /// the Local tab shows instead of rebuilding it every frame the tab is open.
+    /// Bumped whenever `local_tracks` is replaced, so `ui::local` can cache what the Local tab
+    /// shows instead of rebuilding it every frame the tab is open.
     pub(crate) local_tracks_generation: u64,
-    /// Cache for `ui::library::local_view`: what the Local tab shows for the folder open in it.
-    pub(crate) local_view_cache: Option<LocalViewCache>,
+    /// What the Local tab shows where it is, derived once (see `ui::local::View`).
+    pub(crate) local_view_cache: Option<crate::ui::local::ViewCache>,
     pub(crate) local_scanning: bool,
     pub(crate) local_scan_error: Option<String>,
     /// Which folder the Library's Local tab is currently browsing, one path segment per level,
     /// relative to whichever configured root it sits under. Empty is the top level.
     pub(crate) local_browse_path: Vec<String>,
+    /// How the Local tab is browsed — by folder, by album or as one list — for this session.
+    pub(crate) local_mode: crate::ui::local::Mode,
+    /// The album open in the Local tab's Albums view; `None` shows them all.
+    pub(crate) local_album: Option<crate::ui::local::AlbumKey>,
+    /// The Local tab's search, which works as the playlist page's does.
+    pub(crate) local_search: crate::ui::playlist_search::Search,
+    /// The order of the Local tab's songs; `Default` is the order the scan gave.
+    pub(crate) local_sort: PlaylistSort,
     /// Local playlists: loaded once at startup and mutated directly, since there is no server
     /// round trip to hide behind an `Event` — see `local_playlists.rs`'s own doc comment.
     /// Mirrored into `library.playlists.items` by `resync_local_playlists` so the sidebar and
@@ -2387,6 +2406,7 @@ impl App {
             stats_after,
             screenshot,
             page,
+            local_page,
             autoscroll,
             autoscroll_max,
             queue,
@@ -2688,7 +2708,11 @@ impl App {
             edit_revert: None,
             rail_cache: std::collections::HashMap::new(),
             album_cache: std::collections::HashMap::new(),
-            rail_filter: RailFilter::default(),
+            rail_filter: if local_page.is_some() {
+                RailFilter::Local
+            } else {
+                RailFilter::default()
+            },
             new_playlist: None,
             new_playlist_kind: NewPlaylistKind::default(),
             created_playlists: Vec::new(),
@@ -2776,7 +2800,15 @@ impl App {
             local_view_cache: None,
             local_scanning: false,
             local_scan_error: None,
-            local_browse_path: Vec::new(),
+            local_browse_path: local_page
+                .as_ref()
+                .filter(|s| s.mode == crate::ui::local::Mode::Folders)
+                .map(|s| s.path.clone())
+                .unwrap_or_default(),
+            local_mode: local_page.as_ref().map(|s| s.mode).unwrap_or_default(),
+            local_album: local_page.as_ref().and_then(crate::ui::local::Start::album),
+            local_search: Default::default(),
+            local_sort: PlaylistSort::default(),
             local_playlists: crate::local_playlists::load(),
         };
         app.resync_local_playlists();
@@ -2854,6 +2886,12 @@ impl App {
         if matches!(self.history.current(), Route::Playlist(_)) && self.playlist.is_some() {
             self.playlist_search.focus();
             // The field is in the playlist's header, which may have been scrolled away.
+            self.scroll_to_top = true;
+        } else if matches!(self.history.current(), Route::Library)
+            && self.rail_filter == RailFilter::Local
+            && !self.local_tracks.is_empty()
+        {
+            self.local_search.focus();
             self.scroll_to_top = true;
         } else {
             ctx.memory_mut(|m| m.request_focus(crate::ui::topbar::search_id()));
@@ -3148,10 +3186,7 @@ impl App {
             }
         }
         if self.settings.local_folders != before.local_folders {
-            self.local_scanning = true;
-            self.local_scan_error = None;
-            self.backend
-                .scan_local_folders(self.settings.local_folders.clone());
+            self.rescan_local();
         }
         // The toggle takes effect at once; the application id itself is fixed in `discord.rs`,
         // so there is nothing else about the integration that can change.
@@ -8246,6 +8281,14 @@ impl App {
             && self.queue_matches(tracks)
     }
 
+    /// Read the configured folders again, for files added, changed or taken away since.
+    pub(crate) fn rescan_local(&mut self) {
+        self.local_scanning = true;
+        self.local_scan_error = None;
+        self.backend
+            .scan_local_folders(self.settings.local_folders.clone());
+    }
+
     /// One handler for every song menu in the app, so the pages forward the choice rather
     /// than copying the logic.
     pub(crate) fn row_action(&mut self, action: crate::ui::RowAction) {
@@ -8490,6 +8533,7 @@ impl App {
                         .collect(),
                 };
             }
+            RowAction::RescanLocal => self.rescan_local(),
             RowAction::PageLibrary {
                 album,
                 write,
@@ -10568,6 +10612,25 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_pages_parse_from_the_command_line() {
+        use crate::ui::local::{Mode, Start};
+        let start = |mode, path: &[&str]| Start {
+            mode,
+            path: path.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        assert_eq!(super::local_page("local"), Some(start(Mode::Folders, &[])));
+        assert_eq!(
+            super::local_page("local:Radiohead/In Rainbows/"),
+            Some(start(Mode::Folders, &["Radiohead", "In Rainbows"]))
+        );
+        assert_eq!(
+            super::local_page("local-songs"),
+            Some(start(Mode::Songs, &[]))
+        );
+        assert_eq!(super::local_page("library"), None);
+    }
+
     #[test]
     fn stats_pages_parse_from_the_command_line() {
         use super::Route;
