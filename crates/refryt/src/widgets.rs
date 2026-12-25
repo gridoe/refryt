@@ -3632,7 +3632,10 @@ pub(crate) fn page_menu(
                     choice = Some(RowAction::StartMixPlaylist(radio.to_owned()));
                     mui.close();
                 }
-            } else if let Some(first) = menu.tracks.first() {
+            } else if let Some(first) = menu.tracks.first()
+                // A local file has no YouTube song to seed a mix from.
+                && first.local_path.is_none()
+            {
                 if menu_item(mui, palette, Icon::Radio, "Start mix", None).clicked() {
                     choice = Some(RowAction::StartMix(first.video_id.clone()));
                     mui.close();
