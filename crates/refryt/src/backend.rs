@@ -714,6 +714,10 @@ pub enum PageWrite {
 }
 
 async fn fetch_bytes(http: &reqwest::Client, url: &str) -> anyhow::Result<bytes::Bytes> {
+    // A local cover is a path on this machine, and no business of any server's.
+    if !is_web(url) {
+        anyhow::bail!("not a web address");
+    }
     Ok(http
         .get(url)
         .send()
@@ -721,6 +725,10 @@ async fn fetch_bytes(http: &reqwest::Client, url: &str) -> anyhow::Result<bytes:
         .error_for_status()?
         .bytes()
         .await?)
+}
+
+fn is_web(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
 }
 
 /// Look up the #1 artist's actual portrait on YouTube Music so the wrapped card shows the artist
@@ -948,7 +956,7 @@ fn parse_progress(line: &str) -> Option<f32> {
 
 /// The track's cover art bytes, for embedding. Best-effort.
 async fn cover_bytes(http: &reqwest::Client, track: &Track) -> Option<Vec<u8>> {
-    let url = track.thumbnail.as_deref()?;
+    let url = track.thumbnail.as_deref().filter(|url| is_web(url))?;
     let response = http.get(url).send().await.ok()?;
     if !response.status().is_success() {
         return None;
@@ -1928,7 +1936,7 @@ impl Backend {
             .await;
             let best_url = artist_photo.as_deref().or(data.cover_url.as_deref());
             let cover = match best_url {
-                Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
+                Some(url) if is_web(url) => {
                     let sized = images::sized_url(url, 800);
                     tokio::time::timeout(
                         std::time::Duration::from_secs(6),
@@ -1937,8 +1945,21 @@ impl Backend {
                     .await
                     .ok()
                     .and_then(Result::ok)
+                    .map(|bytes| bytes.to_vec())
                 }
-                _ => None,
+                // A top song of the user's own files: its cover is on disk.
+                Some(url) => {
+                    match crate::local::cover_path(url).map(std::path::Path::to_path_buf) {
+                        Some(path) => tokio::task::spawn_blocking(move || {
+                            crate::local::cover_bytes(&path).ok()
+                        })
+                        .await
+                        .ok()
+                        .flatten(),
+                        None => None,
+                    }
+                }
+                None => None,
             };
             let result =
                 tokio::task::spawn_blocking(move || -> anyhow::Result<std::path::PathBuf> {
@@ -3210,6 +3231,25 @@ impl Backend {
                     dominant,
                 }))
             };
+            // A local file's cover is read from disk every time rather than kept in the cover
+            // cache: the file is already on disk, and may change under the same path.
+            if let Some(path) = crate::local::cover_path(&url).map(std::path::Path::to_path_buf) {
+                let decoded = tokio::task::spawn_blocking(move || {
+                    crate::local::cover_bytes(&path).and_then(|bytes| decode(&bytes))
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|decoded| decoded);
+                let event = match decoded {
+                    Ok(decoded) => ready(decoded),
+                    Err(e) => {
+                        debug!(%url, error = %e, "local cover failed to load");
+                        Event::ImageFailed(key, px, wide)
+                    }
+                };
+                Self::emit(&tx, &ctx, event);
+                return;
+            }
             let kept = covers.get(&url).await;
             if let Some(kept) = kept.as_ref().filter(|kept| !kept.stale) {
                 match decode(&kept.bytes) {

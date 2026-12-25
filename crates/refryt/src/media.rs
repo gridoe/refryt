@@ -78,11 +78,7 @@ pub(crate) fn playback_state(
         title: t.title.clone(),
         artists: t.artists.iter().map(|a| a.name.clone()).collect(),
         album: t.album.clone().unwrap_or_default(),
-        artwork_url: t
-            .thumbnail
-            .as_deref()
-            .map(str::to_owned)
-            .unwrap_or_default(),
+        artwork_url: t.thumbnail.as_deref().map(artwork_url).unwrap_or_default(),
         url: crate::model::track_url(&t.video_id),
     });
     let duration = if duration > 0.0 {
@@ -107,5 +103,42 @@ pub(crate) fn playback_state(
             can_go_previous: can_previous,
             can_seek: duration.is_some(),
         },
+    }
+}
+
+/// The cover address the OS is given. A local cover is a path of our own making, which no other
+/// program understands: an image file beside the songs goes as a `file://` URL, and a picture
+/// inside an audio file is left out, as the OS has no way to read it from there.
+fn artwork_url(thumbnail: &str) -> String {
+    let Some(path) = crate::local::cover_path(thumbnail) else {
+        return thumbnail.to_owned();
+    };
+    // Windows' media overlay is handed the address as a stream to open, which it can only do
+    // for web addresses here; a `file://` one fails the whole update, title included.
+    if cfg!(windows) || crate::local::is_audio(path) {
+        return String::new();
+    }
+    url::Url::from_file_path(path)
+        .map(String::from)
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_local_cover_reaches_the_os_only_as_a_file_url() {
+        assert_eq!(
+            artwork_url("https://lh3.googleusercontent.com/x=w120-h120"),
+            "https://lh3.googleusercontent.com/x=w120-h120"
+        );
+        assert_eq!(artwork_url("local-cover:/music/Album/song.flac"), "");
+        let folder = artwork_url("local-cover:/music/My Album/cover.jpg");
+        if cfg!(windows) {
+            assert_eq!(folder, "");
+        } else {
+            assert_eq!(folder, "file:///music/My%20Album/cover.jpg");
+        }
     }
 }

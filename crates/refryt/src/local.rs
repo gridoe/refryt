@@ -8,6 +8,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use lofty::file::TaggedFile;
+use lofty::picture::{Picture, PictureType};
+use lofty::prelude::*;
+
 use crate::model::{ArtistLink, ChartTrend, LikeStatus, Track};
 
 /// Allow-listed rather than deny-listed: an unrecognised extension is far more likely to be
@@ -16,6 +20,31 @@ use crate::model::{ArtistLink, ChartTrend, LikeStatus, Track};
 const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "wav", "flac", "ogg", "oga", "m4a", "aac", "opus", "wma",
 ];
+
+/// What a local track's `thumbnail` starts with, followed by an absolute path: an audio file
+/// whose own tags hold the picture, or an image file. The image pipeline reads these from disk;
+/// nothing else may treat one as a URL.
+pub const COVER_SCHEME: &str = "local-cover:";
+
+/// The file a `local-cover:` thumbnail points at, or `None` for any other kind of address.
+pub fn cover_path(url: &str) -> Option<&Path> {
+    url.strip_prefix(COVER_SCHEME).map(Path::new)
+}
+
+/// The picture a `local-cover:` path stands for, as the encoded bytes it was stored as.
+/// Blocking file I/O.
+pub fn cover_bytes(path: &Path) -> anyhow::Result<Vec<u8>> {
+    if is_audio(path) {
+        let tagged = lofty::probe::Probe::open(path)?
+            .options(lofty::config::ParseOptions::new().read_properties(false))
+            .read()?;
+        embedded_picture(&tagged)
+            .map(|picture| picture.data().to_vec())
+            .ok_or_else(|| anyhow::anyhow!("{} has no cover in its tags", path.display()))
+    } else {
+        Ok(std::fs::read(path)?)
+    }
+}
 
 /// Walks every root recursively and returns one `Track` per audio file found. Best-effort: a
 /// file lofty can't read its tags for still becomes a track (titled from its filename, with no
@@ -41,10 +70,18 @@ pub fn scan(roots: &[String]) -> Vec<Track> {
         .collect()
 }
 
-fn is_audio(path: &Path) -> bool {
+pub(crate) fn is_audio(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| AUDIO_EXTENSIONS.iter().any(|a| a.eq_ignore_ascii_case(ext)))
+}
+
+/// The front cover among a file's pictures, or its first picture when none is marked as one.
+fn embedded_picture(tagged: &TaggedFile) -> Option<&Picture> {
+    let pictures = || tagged.tags().iter().flat_map(|t| t.pictures());
+    pictures()
+        .find(|p| p.pic_type() == PictureType::CoverFront)
+        .or_else(|| pictures().next())
 }
 
 fn track_from_path(path: &Path) -> Option<Track> {
@@ -59,7 +96,6 @@ fn track_from_path(path: &Path) -> Option<Track> {
 
     let (title, artist, album, duration) = match lofty::probe::read_from_path(&canonical) {
         Ok(tagged) => {
-            use lofty::prelude::*;
             let tag = tagged.primary_tag();
             let non_empty = |c: std::borrow::Cow<'_, str>| {
                 let s = c.into_owned();

@@ -132,7 +132,9 @@ fn cover_url(youtube_id: Option<&str>, thumbnail: Option<&str>, wide: bool) -> O
     // The `i.ytimg.com` stills never make it through here: they are the generated, possibly
     // letterboxed frames, and the fallback below knows to ask for the right one by kind. Every
     // other host is real album art.
+    // Only a web address can go: a local file's cover is a path on this machine.
     if let Some(thumbnail) = thumbnail
+        && thumbnail.starts_with("https://")
         && !thumbnail.contains("i.ytimg.com")
     {
         // Rewritten square, both so Discord crops nothing and so the request is for exactly the
@@ -435,6 +437,15 @@ mod tests {
             ..presence()
         };
         let json = serde_json::to_value(long.activity()).unwrap();
+        assert!(json.get("assets").is_none());
+
+        // A cover from the user's own files is a path on their machine, never sent.
+        let own = Presence {
+            youtube_id: None,
+            thumbnail: Some("local-cover:/home/someone/Music/cover.jpg".into()),
+            ..presence()
+        };
+        let json = serde_json::to_value(own.activity()).unwrap();
         assert!(json.get("assets").is_none());
     }
 
