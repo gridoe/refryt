@@ -739,12 +739,31 @@ pub(crate) fn system_cjk_fonts() -> &'static [(&'static str, &'static [u8])] {
 /// leaking is the lifetime epaint wants: `&'static [u8]` has to outlive every glyph lookup
 /// egui makes, i.e. the whole process, which is exactly what a leak gives it.
 pub(crate) fn mapped_font(path: impl AsRef<std::path::Path>) -> Option<&'static [u8]> {
+    mapped_font_with(path.as_ref(), |_| Some(())).map(|(bytes, ())| bytes)
+}
+
+/// The same for a font that has to pass `check` first: one that does not is unmapped again. A
+/// file is mapped once however often it is asked for, so its address says which font it is.
+pub(crate) fn mapped_font_with<T>(
+    path: &std::path::Path,
+    check: impl FnOnce(&[u8]) -> Option<T>,
+) -> Option<(&'static [u8], T)> {
+    static KEPT: std::sync::Mutex<Vec<(std::path::PathBuf, &'static [u8])>> =
+        std::sync::Mutex::new(Vec::new());
+
+    let mut kept = KEPT.lock().ok()?;
+    if let Some(&(_, bytes)) = kept.iter().find(|(known, _)| known == path) {
+        return check(bytes).map(|checked| (bytes, checked));
+    }
     let file = std::fs::File::open(path).ok()?;
     // SAFETY: as in `emoji::load_font` — a font file replaced under a running process is seen
     // as changed bytes; skrifa bounds-checks every read and a bad parse yields fallback boxes,
     // never UB.
     let map = (unsafe { memmap2::Mmap::map(&file) }).ok()?;
-    Some(&**Box::leak(Box::new(map)))
+    let checked = check(&map)?;
+    let bytes: &'static [u8] = Box::leak(Box::new(map));
+    kept.push((path.to_owned(), bytes));
+    Some((bytes, checked))
 }
 
 // ---------------------------------------------------------------------------------------------

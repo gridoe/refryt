@@ -17,6 +17,8 @@ use tiny_skia::{
     Color, FillRule, GradientStop, Mask, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Point,
     RadialGradient, Rect, SpreadMode, Stroke, Transform,
 };
+use unicode_bidi::BidiInfo;
+use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::listening_stats::{Report, StatsRange};
 use crate::model::Entry;
@@ -813,48 +815,89 @@ impl FontStack {
             faces.push(emoji);
         }
         let mut stack = Self { faces };
+        let mut found = Vec::new();
         for ch in data
             .top_artists
             .iter()
             .chain(&data.top_songs)
             .flat_map(|name| name.chars())
         {
+            // A rare letter can be missing from its script's font as well.
             if stack.resolve(ch).is_none()
-                && let Some(face) = crate::script_fonts::face_for(ch).and_then(|f| f.font())
+                && let Some(face) = crate::script_fonts::face_for(ch)
+                && !found.contains(&face)
             {
-                stack.faces.push(face);
+                found.push(face);
+                stack.faces.extend(face.font());
             }
         }
         stack
     }
 
-    fn resolve(&self, ch: char) -> Option<usize> {
-        self.faces
-            .iter()
-            .position(|face| face.charmap().map(ch).is_some())
+    fn has(&self, face: usize, ch: char) -> bool {
+        self.faces[face]
+            .charmap()
+            .map(ch)
+            .is_some_and(|glyph| glyph != GlyphId::NOTDEF)
     }
 
-    /// `text` cut into stretches one face draws whole. A space stays with the word before it,
-    /// or the words of a right-to-left name would be laid out one by one from the left.
+    fn resolve(&self, ch: char) -> Option<usize> {
+        (0..self.faces.len()).find(|&face| self.has(face, ch))
+    }
+
+    /// `text` cut into stretches one face draws whole. A letter keeps its marks, and a space
+    /// stays with the word before it, or an Arabic name would be shaped word by word.
     fn runs(&self, text: &str) -> Vec<(usize, String)> {
         let mut runs: Vec<(usize, String)> = Vec::new();
-        for ch in text.chars() {
-            if let Some((face, run)) = runs.last_mut()
-                && (ch.is_whitespace() || matches!(ch, '\u{200C}' | '\u{200D}'))
-                && self.faces[*face].charmap().map(ch).is_some()
-            {
-                run.push(ch);
+        let mut push = |face: usize, part: &str| match runs.last_mut() {
+            Some((last, run)) if *last == face => run.push_str(part),
+            _ => runs.push((face, part.to_owned())),
+        };
+        let mut before = None;
+        for letter in text.graphemes(true) {
+            // The shaper hides joiners and variation selectors, so no face needs to have them.
+            let whole = |face: usize| {
+                letter
+                    .chars()
+                    .filter(|c| !matches!(c, '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}'))
+                    .all(|c| self.has(face, c))
+            };
+            let space = letter.chars().all(char::is_whitespace);
+            let face = before
+                .filter(|&face| space && whole(face))
+                .or_else(|| (0..self.faces.len()).find(|&face| whole(face)));
+            if let Some(face) = face {
+                push(face, letter);
+                before = Some(face);
                 continue;
             }
-            let Some(face) = self.resolve(ch) else {
-                continue;
-            };
-            match runs.last_mut() {
-                Some((last, run)) if *last == face => run.push(ch),
-                _ => runs.push((face, ch.to_string())),
+            for ch in letter.chars() {
+                if let Some(face) = self.resolve(ch) {
+                    push(face, ch.encode_utf8(&mut [0; 4]));
+                    before = Some(face);
+                }
             }
         }
         runs
+    }
+
+    /// `text` in the order it is drawn, from the left: Arabic and Hebrew run the other way, the
+    /// digits and Latin words among them do not. Each part says whether it reads from the right.
+    fn drawn_order(&self, text: &str) -> Vec<(usize, String, bool)> {
+        let bidi = BidiInfo::new(text, None);
+        let mut parts = Vec::new();
+        for line in &bidi.paragraphs {
+            let (levels, stretches) = bidi.visual_runs(line, line.range.clone());
+            for stretch in stretches {
+                let from_right = levels[stretch.start].is_rtl();
+                let mut runs = self.runs(&text[stretch]);
+                if from_right {
+                    runs.reverse();
+                }
+                parts.extend(runs.into_iter().map(|(face, run)| (face, run, from_right)));
+            }
+        }
+        parts
     }
 
     /// Every glyph of `text`, and how wide the line is. Shaped as the app's own text is: letters
@@ -863,7 +906,7 @@ impl FontStack {
     fn layout(&self, text: &str, size: f32, weight: f32, tracking_em: f32) -> (Vec<Placed>, f32) {
         let mut placed = Vec::new();
         let mut cursor = 0.0_f32;
-        for (index, run) in self.runs(text) {
+        for (index, run, from_right) in self.drawn_order(text) {
             let face = &self.faces[index];
             let units = f32::from(face.head().map_or(1000, |head| head.units_per_em()));
             let scale = size / units;
@@ -872,13 +915,20 @@ impl FontStack {
             let shaper = data.shaper(face).instance(Some(&instance)).build();
             let mut buffer = harfrust::UnicodeBuffer::new();
             buffer.push_str(&run);
+            buffer.set_direction(if from_right {
+                harfrust::Direction::RightToLeft
+            } else {
+                harfrust::Direction::LeftToRight
+            });
             buffer.guess_segment_properties();
             let shaped = shaper.shape(buffer, harfrust::ShapeOptions::new());
+            let mut letter = None;
             for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
-                // A mark has no width of its own, and takes no tracking either.
-                if pos.x_advance > 0 && !placed.is_empty() {
+                // Between letters only: a letter's marks move with it, and Arabic letters join.
+                if letter != Some(info.cluster) && !from_right && !placed.is_empty() {
                     cursor += size * tracking_em;
                 }
+                letter = Some(info.cluster);
                 placed.push(Placed {
                     face: index,
                     glyph: GlyphId::new(info.glyph_id),
@@ -899,25 +949,20 @@ impl FontStack {
         if self.measure(text, size, weight, tracking_em) <= max_w {
             return text.to_owned();
         }
-        let chars: Vec<char> = text.chars().collect();
+        // Cut between letters, never between one and its marks.
+        let cuts: Vec<usize> = text.grapheme_indices(true).map(|(at, _)| at).collect();
+        let cut = |letters: usize| format!("{}…", text[..cuts[letters]].trim_end());
         let mut lo = 0_usize;
-        let mut hi = chars.len();
+        let mut hi = cuts.len() - 1;
         while lo < hi {
             let mid = (lo + hi).div_ceil(2);
-            let mut candidate: String = chars[..mid].iter().collect();
-            candidate.push('…');
-            if self.measure(&candidate, size, weight, tracking_em) <= max_w {
+            if self.measure(&cut(mid), size, weight, tracking_em) <= max_w {
                 lo = mid;
             } else {
                 hi = mid - 1;
             }
         }
-        let mut out: String = chars[..lo].iter().collect();
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-        out
+        cut(lo)
     }
 
     /// Build a single `tiny_skia::Path` for `text` with left edge at x = 0 and baseline at y = 0.
@@ -1165,5 +1210,95 @@ mod tests {
             .take(last_word.len())
             .collect();
         assert_eq!(leading, last_word);
+    }
+
+    /// A stack with the fonts for `names`, or nothing where one of their letters has none.
+    fn fonts_for(names: &[&str]) -> Option<FontStack> {
+        let mut data = sample(StatsRange::Today);
+        data.top_artists = names.iter().map(|name| (*name).to_owned()).collect();
+        let fonts = FontStack::load(&data);
+        names
+            .iter()
+            .flat_map(|name| name.chars())
+            .all(|c| fonts.resolve(c).is_some())
+            .then_some(fonts)
+    }
+
+    /// The words of a line as they stand from the left, each still spelled as it is read.
+    fn words(fonts: &FontStack, text: &str) -> Vec<String> {
+        fonts
+            .drawn_order(text)
+            .into_iter()
+            .map(|(_, run, _)| run.trim().to_owned())
+            .filter(|run| !run.is_empty())
+            .collect()
+    }
+
+    /// A name in two directions keeps the order it is read in, its spaces, and its numbers.
+    #[test]
+    fn a_name_in_two_directions_keeps_its_order() {
+        let names = ["عربي English", "أول - ثاني", "أغنية ٢٠٢٤", "Song أغنية"];
+        let Some(fonts) = fonts_for(&names) else {
+            return;
+        };
+        assert_eq!(words(&fonts, names[0]), ["English", "عربي"]);
+        assert_eq!(words(&fonts, names[2]), ["٢٠٢٤", "أغنية"]);
+        assert_eq!(words(&fonts, names[3]), ["Song", "أغنية"]);
+        // The dash can come from either font, so the glyphs say where the words went.
+        let glyphs = |s: &str| -> Vec<GlyphId> {
+            let line = fonts.layout(s, 32.0, 400.0, 0.0).0;
+            line.iter().map(|p| p.glyph).collect()
+        };
+        assert!(glyphs(names[1]).starts_with(&glyphs("ثاني")));
+        assert!(glyphs(names[1]).ends_with(&glyphs("أول")));
+
+        let width = |s: &str| fonts.measure(s, 32.0, 400.0, 0.0);
+        let apart = width("عربي") + width("English");
+        assert!(width(names[0]) > apart + 2.0, "the space was lost");
+    }
+
+    /// Too long a name ends in an ellipsis on the side it is read towards, and is cut between
+    /// letters: a Hindi vowel sign is never left without its consonant, or the other way round.
+    #[test]
+    fn a_long_name_is_cut_between_letters() {
+        let hindi = "नमस्ते दुनिया";
+        if let Some(fonts) = fonts_for(&[hindi]) {
+            let starts: Vec<usize> = hindi.grapheme_indices(true).map(|(at, _)| at).collect();
+            let whole = fonts.measure(hindi, 32.0, 700.0, -0.01);
+            for step in 1..20 {
+                let room = whole * step as f32 / 20.0;
+                let cut = fonts.truncate(hindi, 32.0, 700.0, -0.01, room);
+                let kept = cut.strip_suffix('…').expect("an ellipsis");
+                assert!(hindi.starts_with(kept));
+                assert!(
+                    starts.contains(&kept.len()) || hindi[kept.len()..].starts_with(' '),
+                    "cut inside a letter: {cut}"
+                );
+            }
+        }
+        let arabic = "عمرو دياب";
+        if let Some(fonts) = fonts_for(&[arabic]) {
+            let room = fonts.measure(arabic, 32.0, 700.0, 0.0) * 0.8;
+            let cut = fonts.truncate(arabic, 32.0, 700.0, 0.0, room);
+            assert!(cut.ends_with('…'));
+            assert_eq!(words(&fonts, &cut)[0], "…");
+        }
+        let fonts = FontStack::load(&sample(StatsRange::Today));
+        assert_eq!(fonts.truncate("Ado", 32.0, 700.0, 0.0, 1.0), "…");
+        assert_eq!(fonts.truncate("", 32.0, 700.0, 0.0, 1.0), "");
+    }
+
+    /// Joined letters stay joined, and marks stay on their letter, whatever the tracking.
+    #[test]
+    fn tracking_goes_between_letters_only() {
+        let names = ["عمرو", "कि"];
+        let Some(fonts) = fonts_for(&names) else {
+            return;
+        };
+        for name in names {
+            let width = |tracking| fonts.measure(name, 32.0, 400.0, tracking);
+            assert!((width(-0.1) - width(0.0)).abs() < 0.01, "{name}");
+        }
+        assert!(fonts.measure("Ado", 32.0, 400.0, -0.1) < fonts.measure("Ado", 32.0, 400.0, 0.0));
     }
 }

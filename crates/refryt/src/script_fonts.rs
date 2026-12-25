@@ -8,8 +8,8 @@
 //!
 //! Looked up on demand rather than at startup: a font costs a file lookup and a parse, and most
 //! people never see more than one or two of these scripts. [`ScriptFonts`] reads the text of
-//! each frame, and the first character of a script nothing registered can draw starts the
-//! lookup on another thread. Until it lands that text shows the boxes it would have shown anyway.
+//! each frame, and the first text in a script nothing registered can draw starts the lookup on
+//! another thread. Until it lands that text shows the boxes it would have shown anyway.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -18,7 +18,8 @@ use std::sync::Mutex;
 
 use egui::epaint::Shape;
 use egui::epaint::text::{FontData, FontInsert, FontPriority, InsertFontFamily, VariationCoords};
-use skrifa::MetadataProvider as _;
+use skrifa::raw::{FileRef, TableProvider as _};
+use skrifa::{FontRef, GlyphId, MetadataProvider as _};
 
 use crate::theme;
 
@@ -49,13 +50,17 @@ const ARIAL_UNICODE: &str = "Supplemental/Arial Unicode.ttf";
 const SCRIPTS: &[Script] = &[
     Script {
         sample: '漢',
-        // With the punctuation and the full-width forms that go with them.
+        // With the radicals, bopomofo, punctuation and full-width forms that go with them.
         ranges: &[
-            (0x3000, 0x303F),
-            (0x3400, 0x4DBF),
+            (0x2E80, 0x303F),
+            (0x3100, 0x312F),
+            (0x31A0, 0x31EF),
+            (0x3200, 0x4DBF),
             (0x4E00, 0x9FFF),
             (0xF900, 0xFAFF),
+            (0xFE30, 0xFE4F),
             (0xFF00, 0xFF65),
+            (0xFFE0, 0xFFE6),
             (0x20000, 0x323AF),
         ],
         family: "Noto Sans CJK JP",
@@ -73,7 +78,13 @@ const SCRIPTS: &[Script] = &[
     },
     Script {
         sample: '한',
-        ranges: &[(0x1100, 0x11FF), (0x3130, 0x318F), (0xAC00, 0xD7AF)],
+        ranges: &[
+            (0x1100, 0x11FF),
+            (0x3130, 0x318F),
+            (0xA960, 0xA97F),
+            (0xAC00, 0xD7FF),
+            (0xFFA0, 0xFFDC),
+        ],
         family: "Noto Sans CJK KR",
         lang: "ko",
         windows: &["malgun.ttf", "gulim.ttc"],
@@ -165,11 +176,12 @@ const SCRIPTS: &[Script] = &[
     },
     Script {
         sample: 'ก',
-        ranges: &[(0x0E00, 0x0E7F)],
+        // Without the baht sign, which Inter has.
+        ranges: &[(0x0E01, 0x0E3A), (0x0E40, 0x0E7F)],
         family: "Noto Sans Thai",
         lang: "th",
         windows: &["LeelawUI.ttf", "leelawad.ttf", "tahoma.ttf"],
-        macos: &["ThonburiUI.ttc", "Thonburi.ttc", ARIAL_UNICODE],
+        macos: &["ThonburiUI.ttc", "Supplemental/Thonburi.ttc", ARIAL_UNICODE],
     },
     Script {
         sample: 'ກ',
@@ -225,7 +237,11 @@ const SCRIPTS: &[Script] = &[
         family: "Noto Sans Ethiopic",
         lang: "am",
         windows: &["ebrima.ttf", "nyala.ttf"],
-        macos: &["Supplemental/Kefa.ttc", "Kefa.ttc"],
+        macos: &[
+            "Supplemental/KefaIII.ttf",
+            "Supplemental/Kefa.ttc",
+            "Kefa.ttc",
+        ],
     },
     Script {
         sample: 'א',
@@ -273,19 +289,47 @@ pub(crate) struct Face {
 }
 
 impl Face {
-    pub(crate) fn font(self) -> Option<skrifa::FontRef<'static>> {
-        skrifa::FontRef::from_index(self.bytes, self.index).ok()
+    pub(crate) fn font(self) -> Option<FontRef<'static>> {
+        FontRef::from_index(self.bytes, self.index).ok()
     }
+}
 
-    /// Whether the face can draw `c`. An outline is asked for as well as a mapping: epaint
-    /// draws nothing else, so a bitmap font would only swap the box for a blank.
-    fn draws(self, c: char) -> bool {
-        self.font().is_some_and(|font| {
-            font.charmap()
-                .map(c)
-                .is_some_and(|glyph| font.outline_glyphs().get(glyph).is_some())
-        })
+/// Whether the font can draw `c`. An outline is asked for as well as a mapping: epaint draws
+/// nothing else, so a bitmap font would only swap the box for a blank.
+fn draws(font: &FontRef, c: char) -> bool {
+    font.charmap()
+        .map(c)
+        .filter(|glyph| *glyph != GlyphId::NOTDEF)
+        .is_some_and(|glyph| font.outline_glyphs().get(glyph).is_some())
+}
+
+/// The face of a font file to draw `sample` with: `index` when it is known, or the upright one
+/// nearest the regular weight. A collection can open with any: on macOS 26 the first face is
+/// Thin for Kannada, Bold for Gujarati and Black for Burmese and Armenian.
+fn pick_face(bytes: &[u8], index: Option<u32>, sample: char) -> Option<u32> {
+    if let Some(index) = index {
+        let font = FontRef::from_index(bytes, index).ok()?;
+        return draws(&font, sample).then_some(index);
     }
+    let faces = match FileRef::new(bytes).ok()? {
+        FileRef::Font(_) => 1,
+        FileRef::Collection(collection) => collection.len(),
+    };
+    (0..faces)
+        .filter_map(|i| Some((i, FontRef::from_index(bytes, i).ok()?)))
+        .filter(|(_, font)| draws(font, sample))
+        .min_by_key(|(_, font)| {
+            let traits = font.attributes();
+            let slanted = traits.style != skrifa::attribute::Style::Normal;
+            // A variable font is set to the regular weight when it is registered.
+            let off = if font.fvar().is_ok() {
+                0
+            } else {
+                (traits.weight.value() - 400.0).abs() as u32
+            };
+            (slanted, off)
+        })
+        .map(|(i, _)| i)
 }
 
 /// The system's face for the script `c` is written in, looked up once per script. Blocks on the
@@ -294,57 +338,63 @@ pub(crate) fn face_for(c: char) -> Option<Face> {
     static FOUND: Mutex<Option<HashMap<usize, Option<Face>>>> = Mutex::new(None);
 
     let script = script_of(c)?;
-    let mut found = FOUND.lock().ok()?;
-    let found = found.get_or_insert_default();
-    if let Some(face) = found.get(&script) {
-        return *face;
+    let known = FOUND
+        .lock()
+        .ok()?
+        .get_or_insert_default()
+        .get(&script)
+        .copied();
+    if let Some(face) = known {
+        return face;
     }
+    // Not under the lock: fontconfig can take seconds, and other scripts are not waiting on it.
+    // Two threads after the same script only ask twice, and get the same mapping.
     let wanted = &SCRIPTS[script];
-    // One file often covers several scripts, and mapping it again would register it twice.
-    let face = found
-        .values()
-        .flatten()
-        .copied()
-        .find(|face| face.draws(wanted.sample))
-        .or_else(|| look_up(wanted));
+    let face = look_up(wanted);
     if face.is_none() {
         tracing::info!(lang = wanted.lang, "no system font for this script");
     }
-    found.insert(script, face);
+    FOUND
+        .lock()
+        .ok()?
+        .get_or_insert_default()
+        .insert(script, face);
     face
 }
 
 fn look_up(script: &Script) -> Option<Face> {
     candidates(script).find_map(|(path, index)| {
-        let face = Face {
-            bytes: theme::mapped_font(&path)?,
-            index,
-        };
         // fontconfig always answers with something, and a fixed path may hold an older cut of
         // the font: only one that has the script will do.
-        face.draws(script.sample).then(|| {
-            tracing::debug!(path = %path.display(), index, lang = script.lang, "script font");
-            face
-        })
+        let (bytes, index) =
+            theme::mapped_font_with(&path, |bytes| pick_face(bytes, index, script.sample))?;
+        tracing::debug!(path = %path.display(), index, lang = script.lang, "script font");
+        Some(Face { bytes, index })
     })
 }
 
 #[cfg(target_os = "windows")]
-fn candidates(script: &Script) -> impl Iterator<Item = (PathBuf, u32)> {
+fn candidates(script: &Script) -> impl Iterator<Item = (PathBuf, Option<u32>)> {
     let fonts = std::env::var_os("WINDIR")
         .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
         .join("Fonts");
-    script.windows.iter().map(move |file| (fonts.join(file), 0))
+    script
+        .windows
+        .iter()
+        .map(move |file| (fonts.join(file), None))
 }
 
 #[cfg(target_os = "macos")]
-fn candidates(script: &Script) -> impl Iterator<Item = (PathBuf, u32)> {
+fn candidates(script: &Script) -> impl Iterator<Item = (PathBuf, Option<u32>)> {
     let fonts = Path::new("/System/Library/Fonts");
-    script.macos.iter().map(move |file| (fonts.join(file), 0))
+    script
+        .macos
+        .iter()
+        .map(move |file| (fonts.join(file), None))
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn candidates(script: &Script) -> impl Iterator<Item = (PathBuf, u32)> {
+fn candidates(script: &Script) -> impl Iterator<Item = (PathBuf, Option<u32>)> {
     [
         format!("{},sans-serif:lang={}", script.family, script.lang),
         // The language's own orthography can rule out a font that has the letters all the same.
@@ -357,7 +407,8 @@ fn candidates(script: &Script) -> impl Iterator<Item = (PathBuf, u32)> {
             .output()
             .inspect_err(|e| tracing::warn!(error = %e, "could not ask fontconfig for a font"))
             .ok()?;
-        parse_match(&String::from_utf8_lossy(&out.stdout))
+        let (file, index) = parse_match(&String::from_utf8_lossy(&out.stdout))?;
+        Some((file, Some(index)))
     })
 }
 
@@ -380,7 +431,9 @@ pub struct ScriptFonts {
 const _: () = assert!(SCRIPTS.len() < 32, "one bit each in `ScriptFonts::seen`");
 
 impl ScriptFonts {
-    /// The first character of every script in `shape` not seen before.
+    /// The scripts in `shape` not seen before, each by its sample. Not by the character that
+    /// gave it away: that can be one of the few a bundled font has, such as a full-width
+    /// bracket, and would say the rest are there too.
     fn new_scripts(&mut self, shape: &Shape, new: &mut Vec<char>) {
         match shape {
             Shape::Vec(shapes) => shapes.iter().for_each(|s| self.new_scripts(s, new)),
@@ -390,7 +443,7 @@ impl ScriptFonts {
                         && self.seen & (1 << script) == 0
                     {
                         self.seen |= 1 << script;
-                        new.push(c);
+                        new.push(SCRIPTS[script].sample);
                     }
                 }
             }
@@ -421,16 +474,20 @@ impl egui::Plugin for ScriptFonts {
         // fontconfig may stop to rebuild its cache, which must not hold up the window.
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let mut added: Vec<Face> = Vec::new();
+            let mut found: Vec<Face> = Vec::new();
             for face in new.into_iter().filter_map(face_for) {
-                if !added.contains(&face) {
-                    ctx.add_font(font_insert(face));
-                    added.push(face);
+                if !found.contains(&face) {
+                    found.push(face);
                 }
             }
-            if !added.is_empty() {
-                ctx.request_repaint();
+            if found.is_empty() {
+                return;
             }
+            // All at once: every frame that finds a new font starts the glyph atlas over.
+            for face in found {
+                ctx.add_font(font_insert(face));
+            }
+            ctx.request_repaint();
         });
     }
 }
@@ -495,6 +552,65 @@ mod tests {
         assert_eq!(parse_match("\n0"), None);
     }
 
+    /// Whatever this machine has for a script, it is upright and of the regular weight.
+    #[test]
+    fn a_script_is_drawn_at_the_regular_weight() {
+        for script in SCRIPTS {
+            let Some(font) = face_for(script.sample).and_then(Face::font) else {
+                continue;
+            };
+            let traits = font.attributes();
+            assert_eq!(traits.style, skrifa::attribute::Style::Normal);
+            // Hiragino has no 400, and 300 is its text weight.
+            let regular = (300.0..=500.0).contains(&traits.weight.value());
+            assert!(
+                regular || font.fvar().is_ok(),
+                "{}: {traits:?}",
+                script.lang
+            );
+        }
+    }
+
+    /// Inter has the baht sign and an icon font the full-width bracket, so neither says whether
+    /// the script beside it can be drawn. Each script is looked up once.
+    #[test]
+    fn a_script_is_judged_by_a_letter_of_its_own() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut fonts = ScriptFonts::default();
+        let mut new_in = |text: &str| {
+            let mut new = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.label(text);
+            });
+            out.textures_delta.clear();
+            for clipped in &out.shapes {
+                fonts.new_scripts(&clipped.shape, &mut new);
+            }
+            new
+        };
+        assert!(new_in("฿100").is_empty());
+        assert_eq!(new_in("（公式）日本語"), ['漢']);
+        assert_eq!(new_in("฿ สวัสดี （公式）"), ['ก']);
+        assert!(new_in("สวัสดี 日本語").is_empty());
+    }
+
+    /// A font without the script is refused, and one asked for twice is the same mapping.
+    #[test]
+    fn a_font_is_kept_once_and_only_if_it_has_the_script() {
+        let path = std::env::temp_dir().join(format!("refryt-font-{}.ttf", std::process::id()));
+        std::fs::write(&path, theme::INTER_FONT).unwrap();
+        let ask = |c| theme::mapped_font_with(&path, |bytes| pick_face(bytes, None, c));
+        assert!(ask('漢').is_none());
+        let first = ask('a').unwrap();
+        let second = ask('b').unwrap();
+        assert_eq!(first.1, 0);
+        assert!(std::ptr::eq(first.0, second.0));
+        assert!(ask('漢').is_none());
+        // Windows does not delete a file that is mapped.
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// Text in a script nothing registered covers gets its font, without anyone asking for it.
     /// Scripts this machine has no font for are passed over: a build server may have none.
     #[test]
@@ -502,7 +618,9 @@ mod tests {
         let ctx = egui::Context::default();
         theme::install_fonts(&ctx);
         ctx.add_plugin(ScriptFonts::default());
-        let text: String = SCRIPTS.iter().map(|s| s.sample).collect();
+        // What the bundled fonts have of a script comes first, and must not hide the rest.
+        let samples = SCRIPTS.iter().map(|s| s.sample);
+        let text: String = "（฿".chars().chain(samples).collect();
         let frame = || {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.label(&text);
