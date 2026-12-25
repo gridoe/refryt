@@ -2996,11 +2996,14 @@ pub fn track_row<'a>(ui: &mut Ui, palette: &Palette, row: TrackRow<'a>) -> RowCl
 
         let text_x = art_rect.right() + 12.0;
 
+        // A song with nothing to credit (a local file with no tags) has no second line: its
+        // title sits mid-row rather than over a gap.
+        let one_line = compact || (subtitle.iter().all(Option::is_none) && plays.is_none());
         // Explicit badge first, at a fixed spot so the title never shifts when art loads.
         let mut title_x = text_x;
         if explicit {
             // Beside the title, which sits mid-row when it is the only line.
-            let rise = if compact { 7.5 } else { 17.0 };
+            let rise = if one_line { 7.5 } else { 17.0 };
             let badge =
                 Rect::from_min_size(egui::pos2(text_x, rect.center().y - rise), vec2(15.0, 15.0));
             ui.painter().rect(
@@ -3052,7 +3055,7 @@ pub fn track_row<'a>(ui: &mut Ui, palette: &Palette, row: TrackRow<'a>) -> RowCl
         if let Some(target) = paint_subtitle_marquee(
             ui,
             palette,
-            egui::pos2(title_x, rect.center().y - if compact { 0.0 } else { 9.5 }),
+            egui::pos2(title_x, rect.center().y - if one_line { 0.0 } else { 9.5 }),
             title_w,
             &title_parts,
             None,
