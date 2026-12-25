@@ -29,6 +29,7 @@ pub mod downloads;
 pub mod emoji;
 pub mod entity_stats;
 pub mod flatpak;
+pub mod folder_covers;
 pub mod history_poll;
 pub mod http;
 /// Hyprland on Wayland: hiding the app's own window to the tray and back through a special

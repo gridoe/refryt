@@ -139,7 +139,10 @@ pub fn player_bar(app: &mut App, ui: &mut egui::Ui) {
     // and the credits share the field width from this column, so a short title leaves
     // the credits the whole room instead of almost none. No thumb width when signed
     // out: the thumbs do not draw, so the title keeps the room.
-    let thumbs_w = if app.signed_in() { 72.0 } else { 0.0 };
+    let local_file = app.now.track.as_ref().and_then(|t| t.local_path.clone());
+    // Nor for a file on the computer, which is not on YouTube to be liked there.
+    let ratable = app.signed_in() && local_file.is_none();
+    let thumbs_w = if ratable { 72.0 } else { 0.0 };
     // The seek bar is wider than the transport, and its elapsed-time label hangs left of
     // the bar at subtitle height — the title has to clear the label, not just the buttons,
     // or long titles sit underneath it. The total stands in for the elapsed (at least as
@@ -208,7 +211,11 @@ pub fn player_bar(app: &mut App, ui: &mut egui::Ui) {
         .as_ref()
         .map(|t| widgets::subtitle_width(ui, &crate::ui::track_subtitle(t), None))
         .unwrap_or(0.0)
-        .max(widgets::text_width(ui, &title, &theme::medium(13.0)));
+        .max(widgets::text_width(ui, &title, &theme::medium(13.0)))
+        // What went wrong stands where the credits do, and says nothing cut to a short title.
+        .max(status.as_ref().map_or(0.0, |(text, _)| {
+            widgets::text_width(ui, text, &theme::regular(12.0))
+        }));
     let text_w = (content_w + 8.0)
         .clamp(24.0, FIELD_MAX_W)
         .min((transport_start - thumbs_w - 8.0 - title_x).max(0.0))
@@ -274,7 +281,8 @@ pub fn player_bar(app: &mut App, ui: &mut egui::Ui) {
             app.fs_enter(&ctx);
         }
     }
-    if app.now.track.as_ref().is_some_and(|t| t.album_id.is_some()) && title_hit.hovered() {
+    let titled = app.now.track.as_ref().is_some_and(|t| t.album_id.is_some());
+    if (titled || local_file.is_some()) && title_hit.hovered() {
         // The same hover treatment a row's artist link gets: a pointing hand and a hairline
         // under the text.
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -340,19 +348,20 @@ pub fn player_bar(app: &mut App, ui: &mut egui::Ui) {
     if let Some(route) = navigate {
         app.navigate(route);
     }
-    // A primary click on the title opens its album or single; the menu is the right-click.
-    if title_hit.clicked()
-        && let Some(id) = app.now.track.as_ref().and_then(|t| t.album_id.clone())
-    {
-        app.navigate(Route::Album(id));
+    // A primary click on the title opens its album or single, or the folder a local file is in;
+    // the menu is the right-click.
+    if title_hit.clicked() {
+        if let Some(file) = local_file {
+            app.row_action(RowAction::GoToLocalFolder(file.to_path_buf()));
+        } else if let Some(id) = app.now.track.as_ref().and_then(|t| t.album_id.clone()) {
+            app.navigate(Route::Album(id));
+        }
     }
 
     // Borrow the track to read `like`; the whole `Track` was being deep-cloned every frame
     // just for this. `video_id` is only cloned on an actual click.
     let mut rate: Option<RowAction> = None;
-    if app.signed_in()
-        && let Some(track) = app.now.track.as_ref()
-    {
+    if ratable && let Some(track) = app.now.track.as_ref() {
         let thumbs = Rect::from_min_size(
             egui::pos2(thumbs_x, rect.center().y - 16.0),
             vec2(thumbs_w, 32.0),

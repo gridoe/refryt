@@ -99,6 +99,31 @@ pub fn load() -> Index {
     index
 }
 
+/// Give the local files that are downloads of refryt's what YouTube said of them: the files have
+/// no tags, only the song's id in their name.
+pub fn name_files(index: &Index, tracks: &mut [Track]) {
+    let records: std::collections::HashMap<PathBuf, &Record> = index
+        .entries
+        .values()
+        .filter_map(|r| Some((std::fs::canonicalize(&r.path).ok()?, r)))
+        .collect();
+    if records.is_empty() {
+        return;
+    }
+    for file in tracks {
+        let Some(record) = file.local_path.as_deref().and_then(|p| records.get(p)) else {
+            continue;
+        };
+        let known = record.track.clone().into_track();
+        file.title = known.title;
+        file.artists = known.artists;
+        file.album = known.album;
+        file.album_id = known.album_id;
+        file.duration = file.duration.or(known.duration);
+        file.thumbnail = file.thumbnail.take().or(known.thumbnail);
+    }
+}
+
 pub fn save(index: &Index) -> Result<()> {
     let path = index_path()?;
     if let Some(parent) = path.parent() {
@@ -228,6 +253,41 @@ mod tests {
             thumbnail: None,
             local_path: None,
         }
+    }
+
+    /// A download found among the local files goes by its song's name, not its file's.
+    #[test]
+    fn a_download_among_local_files_keeps_its_name() {
+        let dir = std::env::temp_dir().join(format!("refryt-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Creep [9RfVp-GhKfs].webm");
+        std::fs::write(&path, b"x").unwrap();
+        let file = |path: &Path| Track {
+            title: "Creep [9RfVp-GhKfs]".into(),
+            artists: Vec::new(),
+            album: None,
+            duration: None,
+            local_path: Some(path.into()),
+            ..sample_track()
+        };
+        let mut index = Index::default();
+        let record = Record {
+            path: path.to_string_lossy().into_owned(),
+            track: PersistedTrack::from_track(&sample_track()),
+        };
+        index.entries.insert("9RfVp-GhKfs".into(), record);
+        let real = path.canonicalize().unwrap();
+        let mut tracks = [file(&real), file(Path::new("/m/Creep [9RfVp-GhKfs].webm"))];
+        name_files(&index, &mut tracks);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(tracks[0].title, "Creep");
+        assert_eq!(tracks[0].artists[0].name, "Radiohead");
+        assert_eq!(tracks[0].duration, Some(239));
+        assert_eq!(tracks[0].local_path.as_deref(), Some(real.as_path()));
+        assert_eq!(
+            tracks[1].title, "Creep [9RfVp-GhKfs]",
+            "someone else's file"
+        );
     }
 
     #[test]

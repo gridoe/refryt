@@ -765,6 +765,7 @@ fn action_row(app: &mut App, ui: &mut egui::Ui) {
                 radio_id: None,
                 save_as_new: None,
                 tracks_pending: None,
+                local: Default::default(),
             },
         );
         let description =

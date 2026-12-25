@@ -86,11 +86,18 @@ pub enum Event {
         video_id: String,
         error: String,
     },
-    LocalScanDone {
-        tracks: Vec<Track>,
-    },
+    LocalScanDone(crate::local::Scan),
+    /// Files were added to the music folders, or taken away, since they were last scanned.
+    LocalFoldersChanged,
     LocalScanFailed {
         error: String,
+    },
+    /// A folder of music was picked, to be scanned from now on.
+    MusicFolderPicked(std::path::PathBuf),
+    /// A picture was picked for a folder of local files: the copy kept of it, or why not.
+    FolderCoverPicked {
+        folder: std::path::PathBuf,
+        kept: Result<std::path::PathBuf, String>,
     },
     /// The update check's answer: a newer release, or `None` when this build is the latest.
     /// `manual` is a click on "Check now", which wants an answer either way.
@@ -714,6 +721,10 @@ pub enum PageWrite {
 }
 
 async fn fetch_bytes(http: &reqwest::Client, url: &str) -> anyhow::Result<bytes::Bytes> {
+    // A local cover is a path on this machine, and no business of any server's.
+    if !is_web(url) {
+        anyhow::bail!("not a web address");
+    }
     Ok(http
         .get(url)
         .send()
@@ -721,6 +732,10 @@ async fn fetch_bytes(http: &reqwest::Client, url: &str) -> anyhow::Result<bytes:
         .error_for_status()?
         .bytes()
         .await?)
+}
+
+fn is_web(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
 }
 
 /// Look up the #1 artist's actual portrait on YouTube Music so the wrapped card shows the artist
@@ -948,7 +963,7 @@ fn parse_progress(line: &str) -> Option<f32> {
 
 /// The track's cover art bytes, for embedding. Best-effort.
 async fn cover_bytes(http: &reqwest::Client, track: &Track) -> Option<Vec<u8>> {
-    let url = track.thumbnail.as_deref()?;
+    let url = track.thumbnail.as_deref().filter(|url| is_web(url))?;
     let response = http.get(url).send().await.ok()?;
     if !response.status().is_success() {
         return None;
@@ -1375,12 +1390,23 @@ impl Backend {
         self.rt.spawn(async move {
             let event = match tokio::task::spawn_blocking(move || crate::local::scan(&roots)).await
             {
-                Ok(tracks) => Event::LocalScanDone { tracks },
+                Ok(scan) => Event::LocalScanDone(scan),
                 Err(e) => Event::LocalScanFailed {
                     error: format!("local scan panicked: {e}"),
                 },
             };
             Self::emit(&tx, &ctx, event);
+        });
+    }
+
+    /// Look whether the music folders still are as the scan that gave `stamp` found them.
+    pub fn check_local_folders(&self, roots: Vec<String>, stamp: u64) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        self.rt.spawn(async move {
+            let now = tokio::task::spawn_blocking(move || crate::local::stamp(&roots)).await;
+            if now.is_ok_and(|now| now != stamp) {
+                Self::emit(&tx, &ctx, Event::LocalFoldersChanged);
+            }
         });
     }
 
@@ -1928,7 +1954,7 @@ impl Backend {
             .await;
             let best_url = artist_photo.as_deref().or(data.cover_url.as_deref());
             let cover = match best_url {
-                Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
+                Some(url) if is_web(url) => {
                     let sized = images::sized_url(url, 800);
                     tokio::time::timeout(
                         std::time::Duration::from_secs(6),
@@ -1937,8 +1963,21 @@ impl Backend {
                     .await
                     .ok()
                     .and_then(Result::ok)
+                    .map(|bytes| bytes.to_vec())
                 }
-                _ => None,
+                // A top song of the user's own files: its cover is on disk.
+                Some(url) => {
+                    match crate::local::cover_path(url).map(std::path::Path::to_path_buf) {
+                        Some(path) => tokio::task::spawn_blocking(move || {
+                            crate::local::cover_bytes(&path).ok()
+                        })
+                        .await
+                        .ok()
+                        .flatten(),
+                        None => None,
+                    }
+                }
+                None => None,
             };
             let result =
                 tokio::task::spawn_blocking(move || -> anyhow::Result<std::path::PathBuf> {
@@ -2301,6 +2340,58 @@ impl Backend {
                 },
             };
             Self::emit(&tx, &ctx, event);
+        });
+    }
+
+    /// Ask for a folder of music to scan. As in [`Self::pick_playlist_cover`], the dialog is
+    /// made on the UI thread and waited for off it.
+    pub fn pick_music_folder(&self) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let asked = rfd::AsyncFileDialog::new()
+            .set_title("Choose a folder of music")
+            .pick_folder();
+        self.rt.spawn(async move {
+            if let Some(picked) = asked.await {
+                Self::emit(
+                    &tx,
+                    &ctx,
+                    Event::MusicFolderPicked(picked.path().to_owned()),
+                );
+            }
+        });
+    }
+
+    /// Ask for a picture for a folder of local files, and keep a copy of it.
+    pub fn pick_folder_cover(&self, folder: std::path::PathBuf) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_title("Choose a cover")
+            .set_directory(&folder)
+            .add_filter("Pictures", &crate::playlist_cover::EXTENSIONS);
+        // The same test aid as a playlist's cover has.
+        let scripted = std::env::var_os("REFRYT_COVER_FILE").filter(|_| cfg!(debug_assertions));
+        let asked = scripted.is_none().then(|| dialog.pick_file());
+        self.rt.spawn(async move {
+            let picked = match asked {
+                Some(asked) => asked.await.map(|file| file.path().to_owned()),
+                None => scripted.map(Into::into),
+            };
+            let Some(picked) = picked else {
+                return;
+            };
+            let kept = tokio::task::spawn_blocking(move || {
+                crate::folder_covers::dir()
+                    .and_then(|dir| crate::folder_covers::keep(&picked, &dir))
+            })
+            .await
+            .map_err(|_| "That picture can't be read".to_owned())
+            .and_then(|kept| {
+                kept.map_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), "unusable folder cover");
+                    e.to_string()
+                })
+            });
+            Self::emit(&tx, &ctx, Event::FolderCoverPicked { folder, kept });
         });
     }
 
@@ -2808,14 +2899,19 @@ impl Backend {
             // filesystem path exactly as it takes a URL, and there is nothing to scrobble
             // (YouTube's watch-history endpoint has no idea what this path is).
             if let Some(path) = track.local_path.clone() {
-                let event = match player::load(
-                    &mpv,
-                    &path.to_string_lossy(),
-                    volume,
-                    None,
-                    normalise,
-                    start_at,
-                ) {
+                let loaded = if path.is_file() {
+                    player::load(
+                        &mpv,
+                        &crate::local::plain_path(&path).to_string_lossy(),
+                        volume,
+                        None,
+                        normalise,
+                        start_at,
+                    )
+                } else {
+                    Err(anyhow::anyhow!("This file can't be found any more"))
+                };
+                let event = match loaded {
                     Ok(()) => Event::Playing(track, generation),
                     Err(e) => Event::PlaybackFailed {
                         track,
@@ -3210,6 +3306,25 @@ impl Backend {
                     dominant,
                 }))
             };
+            // A local file's cover is read from disk every time rather than kept in the cover
+            // cache: the file is already on disk, and may change under the same path.
+            if let Some(path) = crate::local::cover_path(&url).map(std::path::Path::to_path_buf) {
+                let decoded = tokio::task::spawn_blocking(move || {
+                    crate::local::cover_bytes(&path).and_then(|bytes| decode(&bytes))
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|decoded| decoded);
+                let event = match decoded {
+                    Ok(decoded) => ready(decoded),
+                    Err(e) => {
+                        debug!(%url, error = %e, "local cover failed to load");
+                        Event::ImageFailed(key, px, wide)
+                    }
+                };
+                Self::emit(&tx, &ctx, event);
+                return;
+            }
             let kept = covers.get(&url).await;
             if let Some(kept) = kept.as_ref().filter(|kept| !kept.stale) {
                 match decode(&kept.bytes) {

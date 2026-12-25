@@ -443,6 +443,13 @@ pub struct Settings {
     /// Folders scanned for local audio files, shown in the Library's Local tab. Absolute paths,
     /// same shape as `playlist_order`.
     pub local_folders: Vec<String>,
+    /// Which of `local_folders` are folded away to just their row in the Local tab.
+    pub local_collapsed: Vec<String>,
+    /// Covers chosen for folders of local files: the folder's path, and the picture's in
+    /// [`crate::folder_covers::dir`].
+    pub folder_covers: std::collections::BTreeMap<String, String>,
+    /// The folders of those whose songs wear the cover too, where they have none of their own.
+    pub folder_covers_on_songs: std::collections::BTreeSet<String>,
     /// The order a playlist opens in. `Default` is the playlist's own; `Reverse` puts the
     /// newest additions first. The page's sort menu still changes it for that visit.
     pub playlist_default_sort: crate::app::PlaylistSort,
@@ -510,6 +517,9 @@ impl Default for Settings {
             lyrics_romanisation: true,
             lrclib_lyrics: None,
             local_folders: Vec::new(),
+            local_collapsed: Vec::new(),
+            folder_covers: Default::default(),
+            folder_covers_on_songs: Default::default(),
             playlist_default_sort: crate::app::PlaylistSort::Default,
             playlist_compact: false,
             sidebar_width: None,

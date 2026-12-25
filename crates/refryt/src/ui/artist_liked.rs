@@ -61,7 +61,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
 
-    let covers = covers(&tracks);
+    let covers = crate::ui::covers(&tracks);
     let tint = crate::ui::header_tint(app, &ui.ctx().clone(), covers.first());
     crate::ui::page_scroll(app, "artist-liked").show(ui, |ui| {
         // Tinted from the songs' own covers, as a playlist's header is from its art.
@@ -82,53 +82,6 @@ fn sorted_tracks(app: &App, id: &str) -> Vec<crate::model::Track> {
         sort => sort.apply(&mut tracks),
     }
     tracks
-}
-
-/// The covers for the header: up to four from different albums, in list order. Four make the
-/// tiled cover; fewer, and the first stands alone. Told apart by album *name* with any edition
-/// in brackets dropped, not by image: "Kiss Land" and "Kiss Land (Deluxe)" are two links to
-/// what reads as the same cover twice.
-fn covers(tracks: &[crate::model::Track]) -> Vec<std::sync::Arc<str>> {
-    let mut seen: Vec<String> = Vec::new();
-    let mut out: Vec<std::sync::Arc<str>> = Vec::new();
-    for t in tracks {
-        let Some(url) = &t.thumbnail else {
-            continue;
-        };
-        let key = match t.album.as_deref() {
-            Some(album) => album
-                .split(['(', '['])
-                .next()
-                .unwrap_or(album)
-                .trim()
-                .to_lowercase(),
-            None => url.to_string(),
-        };
-        if seen.contains(&key) {
-            continue;
-        }
-        seen.push(key);
-        out.push(std::sync::Arc::clone(url));
-        if out.len() == 4 {
-            break;
-        }
-    }
-    out
-}
-
-/// "7 hours, 12 minutes" / "36 minutes" — the playlist header's own wording for a length.
-fn total_length(tracks: &[crate::model::Track]) -> Option<String> {
-    let secs: u64 = tracks.iter().filter_map(|t| t.duration).sum();
-    if secs == 0 {
-        return None;
-    }
-    let (hours, minutes) = (secs / 3600, (secs % 3600) / 60);
-    let plural = |n: u64, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
-    Some(match (hours, minutes) {
-        (0, m) => plural(m.max(1), "minute"),
-        (h, 0) => plural(h, "hour"),
-        (h, m) => format!("{}, {}", plural(h, "hour"), plural(m, "minute")),
-    })
 }
 
 fn header(
@@ -161,7 +114,7 @@ fn header(
         } else {
             format!("{} songs", tracks.len())
         };
-        if let Some(length) = total_length(tracks) {
+        if let Some(length) = crate::ui::total_length(tracks) {
             meta = format!("{meta} • {length}");
         }
         let art_top = ui.cursor().top();
@@ -193,7 +146,7 @@ fn header(
             },
         );
         if covers.len() == 4 {
-            paint_tiled_cover(ui, &p, images, backend, out.art_rect, covers);
+            crate::ui::paint_tiled_cover(ui, images, &p, backend, out.art_rect, covers);
         }
         ui.add_space(out.art_bottom - art_top + 12.0);
         out
@@ -224,43 +177,6 @@ fn header(
     }
     if let Some(route) = out.link {
         app.navigate(route);
-    }
-}
-
-/// Four covers in a 2×2 tile over the header's art, rounded only at the outer corners so the
-/// four read as one cover. A cover still loading leaves its quarter on the placeholder.
-fn paint_tiled_cover(
-    ui: &egui::Ui,
-    palette: &crate::theme::Palette,
-    images: &mut crate::images::Images,
-    backend: &crate::backend::Backend,
-    rect: egui::Rect,
-    covers: &[std::sync::Arc<str>],
-) {
-    let r = widgets::ArtShape::Square.radius(rect).nw;
-    let half = rect.size() / 2.0;
-    ui.painter().rect_filled(
-        rect,
-        widgets::ArtShape::Square.radius(rect),
-        palette.glass(palette.surface),
-    );
-    for (i, url) in covers.iter().take(4).enumerate() {
-        let quarter = egui::Rect::from_min_size(
-            rect.min + egui::vec2((i % 2) as f32 * half.x, (i / 2) as f32 * half.y),
-            half,
-        );
-        let mut corner = egui::CornerRadius::ZERO;
-        match i {
-            0 => corner.nw = r,
-            1 => corner.ne = r,
-            2 => corner.sw = r,
-            _ => corner.se = r,
-        }
-        if let Some(tex) = crate::ui::art_texture(images, backend, ui.ctx(), Some(url), half.x) {
-            egui::Image::new(tex)
-                .corner_radius(corner)
-                .paint_at(ui, quarter);
-        }
     }
 }
 

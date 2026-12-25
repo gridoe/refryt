@@ -347,7 +347,13 @@ impl Images {
 /// Thumbnail URLs end in a size suffix like `=w60-h60-l90-rj`. Left alone we would upscale a
 /// 60px image into a 40px slot on a HiDPI screen and it would look soft. Rewriting `w` and `h`
 /// costs nothing and returns a correctly sized image.
+///
+/// A local cover is a path, which may hold an `=` of its own, so it passes through whole: it is
+/// scaled when decoded instead.
 pub fn sized_url(url: &str, px: u32) -> String {
+    if crate::local::cover_path(url).is_some() {
+        return url.to_owned();
+    }
     let Some(eq) = url.rfind('=') else {
         return url.to_owned();
     };
@@ -393,6 +399,9 @@ pub fn sized_url_wide(url: &str, w: u32) -> String {
 /// wide-shaped variants differ.
 fn sized_url_aspect(url: &str, w: u32, aspect: f32) -> String {
     let h = (w as f32 * aspect).round().max(1.0) as u32;
+    if crate::local::cover_path(url).is_some() {
+        return url.to_owned();
+    }
     let Some(eq) = url.rfind('=') else {
         return url.to_owned();
     };
@@ -585,6 +594,15 @@ fn dominant_from_pixels(pixels: impl Iterator<Item = [u8; 3]>) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_cover_is_never_rewritten() {
+        let url = "local-cover:/music/a=w60-h60/cover.jpg";
+        assert_eq!(sized_url(url, 128), url);
+        assert_eq!(sized_url_wide(url, 128), url);
+        assert_eq!(sized_url_hero(url, 128), url);
+        assert_eq!(sized_backdrop_url(url, BACKDROP_PX), url);
+    }
 
     #[test]
     fn arrival_fade_eases_in_and_stops() {

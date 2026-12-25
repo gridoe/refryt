@@ -180,6 +180,7 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
                             radio_id: a.like_id.as_deref(),
                             save_as_new: None,
                             tracks_pending: None,
+                            local: Default::default(),
                         },
                     )
                 })
