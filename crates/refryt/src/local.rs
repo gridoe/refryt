@@ -546,7 +546,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("refryt-local-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        // The scan knows files by their real path, and macOS' temporary folder is behind a link.
+        dir.canonicalize().unwrap()
     }
 
     fn scan_dir(dir: &Path) -> Vec<Track> {
@@ -842,14 +843,7 @@ mod tests {
         let tracks = scan_dir(&dir);
         std::fs::remove_dir_all(&dir).ok();
 
-        let cover = format!(
-            "{COVER_SCHEME}{}",
-            album
-                .canonicalize()
-                .unwrap_or(album)
-                .join("cover.png")
-                .display()
-        );
+        let cover = format!("{COVER_SCHEME}{}", album.join("cover.png").display());
         assert_eq!(tracks.len(), 3);
         // "cover" beats "folder", and a disc folder borrows its album's.
         assert_eq!(tracks[0].thumbnail.as_deref(), Some(cover.as_str()));
