@@ -1960,7 +1960,7 @@ fn controls(
     let mut rate = None;
     if app.signed_in()
         && side_room >= 72.0
-        && let Some(track) = app.now.track.as_ref()
+        && let Some(track) = app.now.track.as_ref().filter(|t| t.local_path.is_none())
     {
         let thumbs =
             Rect::from_min_size(pos2(column.left(), row.center().y - 16.0), vec2(72.0, 32.0));

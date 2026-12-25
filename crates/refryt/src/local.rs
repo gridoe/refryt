@@ -21,7 +21,9 @@ use crate::model::{ArtistLink, ChartTrend, LikeStatus, Track};
 /// artwork, a playlist file or a stray document sitting in a music folder than a format lofty
 /// and mpv both happen to not support.
 const AUDIO_EXTENSIONS: &[&str] = &[
-    "mp3", "wav", "flac", "ogg", "oga", "m4a", "aac", "opus", "wma",
+    "mp3", "wav", "flac", "ogg", "oga", "m4a", "m4b", "aac", "opus", "wma", "aif", "aiff",
+    // What refryt's own downloads mostly are.
+    "webm", "weba",
 ];
 
 /// What a local track's `thumbnail` starts with, followed by an absolute path: an audio file
@@ -65,17 +67,108 @@ struct Found {
     art: Option<u64>,
 }
 
-/// Walks every root recursively and returns one `Track` per audio file found, ordered by
+/// What a scan found.
+#[derive(Debug, Default)]
+pub struct Scan {
+    pub tracks: Vec<Track>,
+    pub links: Vec<Link>,
+    /// The folders as they were just before they were read (see [`stamp`]).
+    pub stamp: u64,
+}
+
+/// A link met on the way: the songs behind it are known by their real paths, which say nothing
+/// of where in the music folder they are listed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    /// Where it leads, with no links left in it.
+    pub real: PathBuf,
+    /// Where it is, under one of the folders scanned.
+    pub shown: PathBuf,
+}
+
+/// A number that changes when a file or a folder is added, renamed or taken away anywhere under
+/// `roots`. Reads no file, only what the folders say of themselves.
+pub fn stamp(roots: &[String]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for root in roots {
+        let mut folders: Vec<(PathBuf, Option<std::time::SystemTime>)> =
+            walkdir::WalkDir::new(root)
+                .follow_links(true)
+                .into_iter()
+                .flatten()
+                .filter(|entry| entry.file_type().is_dir())
+                .map(|entry| {
+                    let changed = entry.metadata().ok().and_then(|m| m.modified().ok());
+                    (entry.into_path(), changed)
+                })
+                .collect();
+        folders.sort();
+        (root, folders).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// How a folder sits with the music folders there already are.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Beside {
+    /// It is one of them, maybe by another way in.
+    Same,
+    /// It is inside this one, as the settings have it.
+    Inside(String),
+    Apart,
+}
+
+pub fn beside(folders: &[String], new: &str) -> Beside {
+    let real = |f: &str| Path::new(f).canonicalize().unwrap_or_else(|_| f.into());
+    let new = real(new);
+    let holding = folders
+        .iter()
+        .map(|f| (f, real(f)))
+        .filter(|(_, f)| new.starts_with(f))
+        .max_by_key(|(_, f)| f.components().count());
+    match holding {
+        Some((_, f)) if f == new => Beside::Same,
+        Some((folder, _)) => Beside::Inside(folder.clone()),
+        None => Beside::Apart,
+    }
+}
+
+/// A path as other programs take it. Windows' own full form of one (`\\?\C:\Music`), which is how
+/// the scan knows songs there, is refused by the shell; the plain form is only good up to a
+/// length.
+pub fn plain_path(path: &Path) -> PathBuf {
+    if cfg!(windows)
+        && let Some(plain) = path.to_str().and_then(without_verbatim)
+    {
+        return PathBuf::from(plain);
+    }
+    path.to_owned()
+}
+
+fn without_verbatim(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\?\")?;
+    let plain = match rest.strip_prefix(r"UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
+        None => return None,
+    };
+    (plain.encode_utf16().count() < 260).then_some(plain)
+}
+
+/// Walks every root recursively and finds one `Track` per audio file, ordered by
 /// folder, then disc and track number, then file name. Best-effort: a file lofty can't read its
 /// tags for still becomes a track (titled from its filename, with no duration) rather than being
 /// dropped, and a directory entry `walkdir` can't read (permissions, a broken symlink) is skipped
 /// rather than failing the whole scan.
-pub fn scan(roots: &[String]) -> Vec<Track> {
+pub fn scan(roots: &[String]) -> Scan {
+    let stamp = stamp(roots);
     // Two folders, one inside the other, or a link to a file already seen, would otherwise list
     // the same song twice.
     let mut seen = HashSet::new();
     let mut folder_covers = HashMap::new();
     let mut found: Vec<Found> = Vec::new();
+    let mut links: Vec<Link> = Vec::new();
     for root in roots {
         let entries = walkdir::WalkDir::new(root)
             .follow_links(true)
@@ -88,6 +181,15 @@ pub fn scan(roots: &[String]) -> Vec<Track> {
                 }
             });
         for entry in entries {
+            if entry.depth() > 0
+                && entry.path_is_symlink()
+                && let Ok(real) = entry.path().canonicalize()
+            {
+                links.push(Link {
+                    real,
+                    shown: entry.path().to_path_buf(),
+                });
+            }
             if !entry.file_type().is_file() || !is_audio(entry.path()) {
                 continue;
             }
@@ -112,7 +214,7 @@ pub fn scan(roots: &[String]) -> Vec<Track> {
     // Songs of one album usually carry the same picture: pointing them all at the first file
     // that has it means the picture is decoded and uploaded once rather than per song.
     let mut first_with_art: HashMap<u64, Arc<str>> = HashMap::new();
-    found
+    let tracks = found
         .into_iter()
         .map(|mut found| {
             if let Some(art) = found.art
@@ -125,7 +227,12 @@ pub fn scan(roots: &[String]) -> Vec<Track> {
             }
             found.track
         })
-        .collect()
+        .collect();
+    Scan {
+        tracks,
+        links,
+        stamp,
+    }
 }
 
 pub(crate) fn is_audio(path: &Path) -> bool {
@@ -332,8 +439,8 @@ fn cover_in(folder: &Path) -> Option<PathBuf> {
 }
 
 /// "CD1", "CD 2", "Disc 2", "disk_03": a folder that holds one disc of an album.
-fn is_disc_folder(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
+pub(crate) fn is_disc_folder(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
     let Some(rest) = ["cd", "disc", "disk"]
         .iter()
         .find_map(|prefix| lower.strip_prefix(prefix))
@@ -443,7 +550,7 @@ mod tests {
     }
 
     fn scan_dir(dir: &Path) -> Vec<Track> {
-        scan(&[dir.to_string_lossy().into_owned()])
+        scan(&[dir.to_string_lossy().into_owned()]).tracks
     }
 
     fn titles(tracks: &[Track]) -> Vec<&str> {
@@ -661,10 +768,58 @@ mod tests {
             dir.to_string_lossy().into_owned(),
             inner.to_string_lossy().into_owned(),
             dir.to_string_lossy().into_owned(),
-        ]);
+        ])
+        .tracks;
         std::fs::remove_dir_all(&dir).ok();
 
         assert_eq!(titles(&tracks), ["song"]);
+    }
+
+    /// Adding, renaming or removing a song anywhere changes the stamp; playing one does not.
+    #[test]
+    fn a_changed_folder_is_noticed() {
+        let dir = scratch("stamp");
+        let album = dir.join("Album");
+        std::fs::create_dir_all(&album).unwrap();
+        let roots = [dir.to_string_lossy().into_owned()];
+        let before = scan(&roots).stamp;
+        assert_eq!(stamp(&roots), before);
+        // Some file systems only keep whole seconds or so.
+        std::fs::write(album.join("song.webm"), b"x").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::open(&album)
+            .and_then(|f| f.set_modified(later))
+            .ok();
+        let after = scan(&roots);
+        std::fs::remove_dir_all(&dir).ok();
+        #[cfg(unix)]
+        assert_ne!(after.stamp, before);
+        assert_eq!(titles(&after.tracks), ["song"], "refryt's own downloads");
+    }
+
+    #[test]
+    fn a_folder_is_told_from_the_ones_there() {
+        let dir = scratch("beside");
+        let inner = dir.join("Album");
+        std::fs::create_dir_all(&inner).unwrap();
+        let name = |p: &Path| p.to_string_lossy().into_owned();
+        let folders = [name(&dir)];
+        let same = beside(&folders, &format!("{}/Album/..", name(&dir)));
+        let inside = beside(&folders, &name(&inner));
+        let apart = beside(&[name(&inner)], &name(&dir));
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(same, Beside::Same);
+        assert_eq!(inside, Beside::Inside(name(&dir)));
+        assert_eq!(apart, Beside::Apart);
+    }
+
+    #[test]
+    fn a_windows_path_loses_its_long_form() {
+        let plain = |p: &str| without_verbatim(p);
+        assert_eq!(plain(r"\\?\C:\Music\a").as_deref(), Some(r"C:\Music\a"));
+        assert_eq!(plain(r"\\?\UNC\nas\a").as_deref(), Some(r"\\nas\a"));
+        assert_eq!(plain(r"C:\Music"), None);
+        assert_eq!(plain(&format!(r"\\?\C:\{}", "a".repeat(300))), None);
     }
 
     #[test]

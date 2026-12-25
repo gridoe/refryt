@@ -217,11 +217,20 @@ impl Search {
     }
 }
 
-/// Whether a song answers a search: by its title, an artist's name or its album's. `needle` is
-/// already lowercase.
+/// Whether a song answers a search: by its title, an artist's name or its album's, and a local
+/// file by its own name and its folder's too, as many have no tags. `needle` is already lowercase.
 fn answers(t: &Track, needle: &str) -> bool {
     let has = |s: &str| s.to_lowercase().contains(needle);
-    has(&t.title) || t.artists.iter().any(|a| has(&a.name)) || t.album.as_deref().is_some_and(has)
+    has(&t.title)
+        || t.artists.iter().any(|a| has(&a.name))
+        || t.album.as_deref().is_some_and(has)
+        || t.local_path.as_deref().is_some_and(|file| {
+            let folder = file.parent().and_then(std::path::Path::file_name);
+            [file.file_name(), folder]
+                .into_iter()
+                .flatten()
+                .any(|name| has(&name.to_string_lossy()))
+        })
 }
 
 /// Changes whenever the list does — a page arriving, a sort, a removal — without copying it.

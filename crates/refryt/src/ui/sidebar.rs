@@ -266,7 +266,8 @@ fn rail_list(app: &mut App, ui: &mut egui::Ui, rail: bool, card: egui::Rect) {
                 // kicks off a fetch; the menu shows those items at once and an early pick waits
                 // for the songs (`tracks_pending`). A local
                 // playlist never needs this — it's already fully in memory, so `local_view`
-                // below is built fresh every time instead of going through `rail_cache` at all.
+                // below is built from there instead of going through `rail_cache` at all, and
+                // only for the menu that wants it: every row, every frame is a lot of songs.
                 let is_local = p.source == crate::model::PlaylistSource::Local;
                 if response.secondary_clicked()
                     && !is_local
@@ -275,7 +276,9 @@ fn rail_list(app: &mut App, ui: &mut egui::Ui, rail: bool, card: egui::Rect) {
                 {
                     backend.fetch_playlist(p.id.clone());
                 }
-                let local_view = is_local
+                let menu_wanted = response.secondary_clicked()
+                    || egui::Popup::is_id_open(ui.ctx(), widgets::page_menu_id(ui, &p.id));
+                let local_view = (is_local && menu_wanted)
                     .then(|| local_playlists.iter().find(|lp| lp.id == p.id))
                     .flatten()
                     .map(|lp| crate::app::build_local_playlist(lp, local_tracks));
@@ -313,8 +316,9 @@ fn rail_list(app: &mut App, ui: &mut egui::Ui, rail: bool, card: egui::Rect) {
                         save_as_new: None,
                         // The songs a right-click has only just asked for: the menu opens
                         // complete, and an item picked before they land waits for them.
-                        tracks_pending: cached.is_none().then_some(crate::ui::PageKind::Playlist),
-                        rescan: false,
+                        tracks_pending: (cached.is_none() && !is_local)
+                            .then_some(crate::ui::PageKind::Playlist),
+                        local: Default::default(),
                     },
                 ) {
                     menu_action = Some(action);

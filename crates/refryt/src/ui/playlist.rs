@@ -421,7 +421,7 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
                                 .then_some(pl.id.as_str()),
                             save_as_new: None,
                             tracks_pending: None,
-                            rescan: false,
+                            local: Default::default(),
                         },
                     )
                 })

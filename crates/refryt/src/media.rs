@@ -79,7 +79,12 @@ pub(crate) fn playback_state(
         artists: t.artists.iter().map(|a| a.name.clone()).collect(),
         album: t.album.clone().unwrap_or_default(),
         artwork_url: t.thumbnail.as_deref().map(artwork_url).unwrap_or_default(),
-        url: crate::model::track_url(&t.video_id),
+        // A local file has no page to link to.
+        url: if t.local_path.is_some() {
+            String::new()
+        } else {
+            crate::model::track_url(&t.video_id)
+        },
     });
     let duration = if duration > 0.0 {
         Some(Duration::from_secs_f64(duration))

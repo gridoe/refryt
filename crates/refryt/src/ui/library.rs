@@ -9,6 +9,11 @@ use crate::ui::{ListClick, art_texture, card_is_visible, centered, failed, track
 use crate::widgets;
 
 pub fn page(app: &mut App, ui: &mut egui::Ui) {
+    // An open folder or album of local files is a page of its own, headed as a playlist is.
+    if app.in_local_folder() {
+        crate::ui::local::place_page(app, ui);
+        return;
+    }
     // The title scrolls away with the page rather than staying pinned over it.
     crate::ui::page_scroll(app, "library").show(ui, |ui| {
         crate::ui::page_title(ui, &app.palette, "Your library");

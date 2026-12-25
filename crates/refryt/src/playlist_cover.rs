@@ -28,6 +28,12 @@ pub struct Cover {
 
 /// Read a picked file into a [`Cover`]. The errors are worded for the listener.
 pub fn read(path: &Path) -> Result<Cover> {
+    read_at_least(path, MIN_SIDE)
+}
+
+/// [`read`], for a cover that may be as small as `min_side`: YouTube's own limit is no concern
+/// of a picture that stays on this computer.
+pub fn read_at_least(path: &Path, min_side: u32) -> Result<Cover> {
     let size = std::fs::metadata(path)
         .context("That file can't be read")?
         .len();
@@ -45,15 +51,15 @@ pub fn read(path: &Path) -> Result<Cover> {
     if let Ok(turned) = turned {
         picture.apply_orientation(turned);
     }
-    prepare(picture)
+    prepare(picture, min_side)
 }
 
 /// Cut the middle square out of `picture` and encode it.
-fn prepare(picture: DynamicImage) -> Result<Cover> {
+fn prepare(picture: DynamicImage, min_side: u32) -> Result<Cover> {
     let (w, h) = (picture.width(), picture.height());
     let side = w.min(h);
-    if side < MIN_SIDE {
-        bail!("Pick a picture at least {MIN_SIDE} pixels wide and high");
+    if side < min_side {
+        bail!("Pick a picture at least {min_side} pixels wide and high");
     }
     let mut square = picture.crop_imm((w - side) / 2, (h - side) / 2, side, side);
     if side > MAX_SIDE {
@@ -110,7 +116,7 @@ mod tests {
                 Rgb([0, 0, 255])
             }
         });
-        let cover = prepare(DynamicImage::ImageRgb8(wide)).unwrap();
+        let cover = prepare(DynamicImage::ImageRgb8(wide), MIN_SIDE).unwrap();
         let out = sent(&cover);
         assert_eq!(out.dimensions(), (MAX_SIDE, MAX_SIDE));
         for x in [4, MAX_SIDE / 2, MAX_SIDE - 5] {
@@ -122,14 +128,16 @@ mod tests {
 
     #[test]
     fn a_picture_youtube_would_refuse_is_refused_here() {
-        assert!(prepare(DynamicImage::new_rgb8(2000, MIN_SIDE - 1)).is_err());
-        assert!(prepare(DynamicImage::new_rgb8(MIN_SIDE, MIN_SIDE)).is_ok());
+        assert!(prepare(DynamicImage::new_rgb8(2000, MIN_SIDE - 1), MIN_SIDE).is_err());
+        assert!(prepare(DynamicImage::new_rgb8(MIN_SIDE, MIN_SIDE), MIN_SIDE).is_ok());
     }
 
     #[test]
     fn see_through_pixels_become_white() {
         let clear = DynamicImage::new_rgba8(400, 400);
-        let [r, g, b] = sent(&prepare(clear).unwrap()).get_pixel(200, 200).0;
+        let [r, g, b] = sent(&prepare(clear, MIN_SIDE).unwrap())
+            .get_pixel(200, 200)
+            .0;
         assert!(r > 250 && g > 250 && b > 250);
     }
 }

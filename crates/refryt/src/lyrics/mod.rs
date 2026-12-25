@@ -379,6 +379,10 @@ pub async fn fetch(
     api: &crate::api::Api,
     track: &crate::model::Track,
 ) -> anyhow::Result<Option<Lyrics>> {
+    // YouTube knows songs by id, and a local file's is its path: nothing to send there.
+    if track.local_path.is_some() && matches!(source, Source::YouTube | Source::YouTubeSynced) {
+        return Ok(None);
+    }
     let mut found = match source {
         Source::BetterLyrics => better_lyrics::lyrics(http, track).await,
         Source::YouTubeSynced => youtube::synced(http, &track.video_id).await,

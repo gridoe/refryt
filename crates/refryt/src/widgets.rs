@@ -2767,6 +2767,8 @@ pub fn track_row<'a>(ui: &mut Ui, palette: &Palette, row: TrackRow<'a>) -> RowCl
     // the number column and the art yield first, and what they give back is the title's
     // room. A full-size art and a 30pt number column left 21pt of it on a 215pt card,
     // which is one ellipsis. Decided here, because the duration slot below leans on it.
+    // A file on the computer is not on YouTube to be liked there.
+    let show_rating = show_rating && !menu.as_ref().is_some_and(|m| m.track.local_path.is_some());
     let narrow = narrow_row(rect.width());
     // Below this the hover thumbs stop getting a reserved zone of their own and are meant to take
     // the duration's corner instead, the same fallback the narrow queue rows already used. A zone
@@ -3252,7 +3254,10 @@ pub(crate) fn row_menu(
 
             // Block one: what to do with it now. No title header — you know which row you
             // right-clicked, and a truncated one only ate a row's worth of height.
-            if menu_item(mui, palette, Icon::Radio, "Start mix", None).clicked() {
+            // A local file has no YouTube song to seed a mix from.
+            if t.local_path.is_none()
+                && menu_item(mui, palette, Icon::Radio, "Start mix", None).clicked()
+            {
                 choice = Some(RowAction::StartMix(t.video_id.clone()));
                 mui.close();
             }
@@ -3454,6 +3459,18 @@ pub(crate) fn row_menu(
                 });
                 mui.close();
             }
+            if let Some(file) = &t.local_path
+                && menu_item(mui, palette, Icon::Folder, "Go to folder", None).clicked()
+            {
+                choice = Some(RowAction::GoToLocalFolder(file.to_path_buf()));
+                mui.close();
+            }
+            if let Some(dir) = t.local_path.as_deref().and_then(std::path::Path::parent)
+                && menu_item(mui, palette, Icon::FolderOpen, "Open in file manager", None).clicked()
+            {
+                choice = Some(RowAction::OpenFolder(dir.to_owned()));
+                mui.close();
+            }
             if let Some(copied) = sub_menu(
                 mui,
                 palette,
@@ -3544,8 +3561,34 @@ pub struct PageMenu<'a> {
     /// will have once they land, so it opens complete; an item picked before then is reported
     /// as [`super::ui::RowAction::PageWhenLoaded`] and done when they arrive.
     pub(crate) tracks_pending: Option<super::ui::PageKind>,
-    /// Offers "Rescan folders": the Local tab, whose songs are only as fresh as the last scan.
+    /// What the Local tab's menus add.
+    pub local: LocalMenu,
+}
+
+/// A cover the listener chose for a folder of local files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChosenCover {
+    /// Whether the songs in it without a cover of their own wear it too.
+    pub on_songs: bool,
+}
+
+/// The items a [`PageMenu`] offers for folders of local files.
+#[derive(Default)]
+pub struct LocalMenu {
+    /// "Open in file manager", on this folder.
+    pub open: Option<std::path::PathBuf>,
+    /// "Choose cover…" for this folder. Where it has a chosen one (see [`ChosenCover`]), also
+    /// "Show on its songs" and "Remove cover".
+    pub cover: Option<(std::path::PathBuf, Option<ChosenCover>)>,
+    /// "Rescan folders": the songs are only as fresh as the last scan.
     pub rescan: bool,
+    /// "Remove from refryt", for one of the folders chosen in Settings, by its path there.
+    pub remove: Option<String>,
+}
+
+/// The id [`page_menu`] opens a page's menu under, to tell whether it is open.
+pub(crate) fn page_menu_id(ui: &Ui, page_id: &str) -> egui::Id {
+    ui.id().with(("ytm-page-menu", page_id))
 }
 
 /// A page header's ••• menu, reporting the choice.
@@ -3561,7 +3604,7 @@ pub(crate) fn page_menu(
 ) -> Option<super::ui::RowAction> {
     use super::ui::RowAction;
     let mut popup = egui::Popup::new(
-        ui.id().with(("ytm-page-menu", menu.page_id)),
+        page_menu_id(ui, menu.page_id),
         ui.ctx().clone(),
         response,
         ui.layer_id(),
@@ -3792,12 +3835,47 @@ pub(crate) fn page_menu(
             groups.start(
                 mui,
                 palette,
-                menu.manage || menu.remove_from_library || menu.rescan,
+                menu.manage
+                    || menu.remove_from_library
+                    || menu.local.open.is_some()
+                    || menu.local.cover.is_some()
+                    || menu.local.rescan
+                    || menu.local.remove.is_some(),
             );
-            if menu.rescan
+            if let Some(dir) = &menu.local.open
+                && menu_item(mui, palette, Icon::FolderOpen, "Open in file manager", None).clicked()
+            {
+                choice = Some(RowAction::OpenFolder(dir.clone()));
+                mui.close();
+            }
+            if let Some((folder, chosen)) = &menu.local.cover {
+                if menu_item(mui, palette, Icon::Image, "Choose cover…", None).clicked() {
+                    choice = Some(RowAction::ChooseFolderCover(folder.clone()));
+                    mui.close();
+                }
+                if let Some(ChosenCover { on_songs }) = *chosen {
+                    let state = Some(if on_songs { "On" } else { "Off" });
+                    if menu_item(mui, palette, Icon::Music, "Show on its songs", state).clicked() {
+                        choice = Some(RowAction::FolderCoverOnSongs(folder.clone(), !on_songs));
+                        mui.close();
+                    }
+                    if menu_item(mui, palette, Icon::X, "Remove cover", None).clicked() {
+                        choice = Some(RowAction::RemoveFolderCover(folder.clone()));
+                        mui.close();
+                    }
+                }
+            }
+            if menu.local.rescan
                 && menu_item(mui, palette, Icon::RefreshCw, "Rescan folders", None).clicked()
             {
                 choice = Some(RowAction::RescanLocal);
+                mui.close();
+            }
+            // Not "Delete": the files stay where they are.
+            if let Some(folder) = &menu.local.remove
+                && menu_item(mui, palette, Icon::X, "Remove from refryt", None).clicked()
+            {
+                choice = Some(RowAction::RemoveLocalFolder(folder.clone()));
                 mui.close();
             }
             if menu.manage {
@@ -4161,23 +4239,23 @@ pub fn paint_tiles(
     }
 }
 
-/// A folder with no cover inside: the folder glyph on the empty-art fill.
-pub fn paint_folder_art(ui: &Ui, palette: &Palette, rect: Rect) {
+/// A folder with no cover inside: its glyph on the empty-art fill.
+pub fn paint_folder_art(ui: &Ui, palette: &Palette, rect: Rect, glyph: Icon) {
     ui.painter().rect_filled(
         rect,
         ArtShape::Square.radius(rect),
         palette.glass(palette.surface),
     );
     let g = rect.width() * 0.4;
-    Icon::Folder
+    glyph
         .image(palette.dim, g)
         .paint_at(ui, Rect::from_center_size(rect.center(), vec2(g, g)));
 }
 
 /// What a [`folder_card`] shows for its cover.
 pub enum FolderArt<'a> {
-    /// Nothing inside has a cover: the folder glyph.
-    Glyph,
+    /// No cover: this glyph, for most the folder one.
+    Glyph(Icon),
     /// One cover, loaded or still on its way.
     One(Option<&'a egui::TextureHandle>),
     /// Four covers from four different albums, tiled.
@@ -4223,7 +4301,7 @@ pub fn folder_card(
             ));
         }
         match art {
-            FolderArt::Glyph => paint_folder_art(ui, palette, art_rect),
+            FolderArt::Glyph(icon) => paint_folder_art(ui, palette, art_rect, icon),
             FolderArt::One(texture) => paint_art(ui, palette, art_rect, texture, shape),
             FolderArt::Tiles(covers) => paint_tiles(ui, palette, art_rect, covers),
         }
@@ -4417,7 +4495,7 @@ fn card_menu(
                 radio_id: menu.radio_id,
                 save_as_new: None,
                 tracks_pending: menu.tracks_pending,
-                rescan: false,
+                local: Default::default(),
             },
         ),
     }
@@ -6938,7 +7016,7 @@ mod tests {
                         radio_id: None,
                         save_as_new: None,
                         tracks_pending: None,
-                        rescan: false,
+                        local: Default::default(),
                     },
                 );
             })

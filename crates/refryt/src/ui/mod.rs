@@ -484,6 +484,18 @@ pub(crate) enum RowAction {
     },
     /// Read the Local tab's folders again.
     RescanLocal,
+    /// Open the folder a local file is in, in the Local tab.
+    GoToLocalFolder(std::path::PathBuf),
+    /// Show a folder of local files in the desktop's file manager.
+    OpenFolder(std::path::PathBuf),
+    /// Pick a picture for a folder of local files to wear.
+    ChooseFolderCover(std::path::PathBuf),
+    /// Take the picked picture off again.
+    RemoveFolderCover(std::path::PathBuf),
+    /// Whether the songs in the folder without a cover of their own wear the folder's.
+    FolderCoverOnSongs(std::path::PathBuf, bool),
+    /// Stop scanning one of the configured music folders, by its path in the settings.
+    RemoveLocalFolder(String),
     /// Flip an album or playlist header's library membership. `album` picks the page;
     /// `in_library` is the state being asked for, so a refusal reverts to `!in_library`.
     PageLibrary {
@@ -3663,7 +3675,9 @@ pub(crate) fn section(ui: &mut egui::Ui, palette: &theme::Palette, name: &str) {
 /// tiled cover; fewer, and the first stands alone. Told apart by album *name* with any edition
 /// in brackets dropped, not by image: "Kiss Land" and "Kiss Land (Deluxe)" are two links to
 /// what reads as the same cover twice.
-pub(crate) fn covers(tracks: &[crate::model::Track]) -> Vec<std::sync::Arc<str>> {
+pub(crate) fn covers<'a>(
+    tracks: impl IntoIterator<Item = &'a crate::model::Track>,
+) -> Vec<std::sync::Arc<str>> {
     let mut seen: Vec<String> = Vec::new();
     let mut out: Vec<std::sync::Arc<str>> = Vec::new();
     for t in tracks {

@@ -1240,6 +1240,16 @@ fn nearest_song_id(tracks: &[Track], from: usize) -> Option<String> {
         .map(|t| t.video_id.clone())
 }
 
+/// The scanned songs by the file they are, for looking up a playlist's many at once.
+fn local_tracks_by_path(
+    local_tracks: &[Track],
+) -> std::collections::HashMap<&std::path::Path, &Track> {
+    local_tracks
+        .iter()
+        .filter_map(|t| Some((t.local_path.as_deref()?, t)))
+        .collect()
+}
+
 /// A local playlist's tracks, resolved against the current scan — a `track_paths` entry with
 /// no matching current track (its file moved or was removed since) is simply dropped rather
 /// than shown as a broken row. Free rather than an `App` method so the sidebar's rail-menu
@@ -1249,14 +1259,12 @@ pub(crate) fn build_local_playlist(
     lp: &crate::local_playlists::LocalPlaylist,
     local_tracks: &[Track],
 ) -> crate::model::Playlist {
+    let by_path = local_tracks_by_path(local_tracks);
     let tracks: Vec<Track> = lp
         .track_paths
         .iter()
         .filter_map(|path| {
-            let mut t = local_tracks
-                .iter()
-                .find(|t| t.local_path.as_deref() == Some(path.as_path()))?
-                .clone();
+            let mut t = (*by_path.get(path.as_path())?).clone();
             // Not carried from the scan (a plain local track has no playlist to be a member
             // of) — set fresh per playlist, exactly as YouTube's own `set_video_id` is only
             // ever a playlist row's property, not a track's. This is what makes "Remove from
@@ -1274,7 +1282,7 @@ pub(crate) fn build_local_playlist(
         year: None,
         duration_text: None,
         track_count: Some(format!("{} tracks", tracks.len())),
-        thumbnail: None,
+        thumbnail: tracks.iter().find_map(|t| t.thumbnail.clone()),
         editable: true,
         cover_edit: crate::model::CoverEdit::No,
         privacy: None,
@@ -1290,15 +1298,22 @@ pub(crate) fn build_local_playlist(
 
 /// A local playlist as the `PlaylistRef` the sidebar and Library page already know how to
 /// render — `editable: true` since it's always yours to add to, `track_count` computed rather
-/// than fetched since there's no server round trip that would carry one.
-fn local_playlist_ref(lp: &crate::local_playlists::LocalPlaylist) -> crate::model::PlaylistRef {
+/// than fetched since there's no server round trip that would carry one. Its cover is that of
+/// its first song that has one, as the playlist's own page shows.
+fn local_playlist_ref(
+    lp: &crate::local_playlists::LocalPlaylist,
+    by_path: &std::collections::HashMap<&std::path::Path, &Track>,
+) -> crate::model::PlaylistRef {
     crate::model::PlaylistRef {
         id: lp.id.clone(),
         title: lp.title.clone(),
         author: String::new(),
         author_id: None,
         track_count: Some(format!("{} tracks", lp.track_paths.len())),
-        thumbnail: None,
+        thumbnail: lp
+            .track_paths
+            .iter()
+            .find_map(|p| by_path.get(p.as_path())?.thumbnail.clone()),
         editable: true,
         source: crate::model::PlaylistSource::Local,
     }
@@ -1629,6 +1644,23 @@ fn reorder_tracks(items: &mut Vec<Track>, from: usize, to: usize) -> Option<(Arc
     Some((set_video_id, before_set_video_id))
 }
 
+/// Add the files `paths` does not have yet, and return how many that were.
+fn add_paths(paths: &mut Vec<std::path::PathBuf>, files: Vec<std::path::PathBuf>) -> usize {
+    let mut known: std::collections::HashSet<_> = paths.iter().cloned().collect();
+    let before = paths.len();
+    paths.extend(files.into_iter().filter(|f| known.insert(f.clone())));
+    paths.len() - before
+}
+
+/// Put the files of `paths` that are in `shown` in its order. The others stay where they are.
+fn reorder_paths(paths: &mut [std::path::PathBuf], shown: Vec<std::path::PathBuf>) {
+    let seen: std::collections::HashSet<_> = shown.iter().cloned().collect();
+    let places = paths.iter_mut().filter(|p| seen.contains(*p));
+    for (place, path) in places.zip(shown) {
+        *place = path;
+    }
+}
+
 /// Whether this is a Wayland session — `$WAYLAND_DISPLAY`, the same environment variable every
 /// cross-platform GUI toolkit checks for this, since there is no portable API for it.
 pub(crate) fn is_wayland() -> bool {
@@ -1957,6 +1989,9 @@ pub struct App {
     pub(crate) local_tracks_generation: u64,
     /// What the Local tab shows where it is, derived once (see `ui::local::View`).
     pub(crate) local_view_cache: Option<crate::ui::local::ViewCache>,
+    /// The links the scan went through, and what the folders were like when it did.
+    pub(crate) local_links: Vec<crate::local::Link>,
+    local_stamp: u64,
     pub(crate) local_scanning: bool,
     pub(crate) local_scan_error: Option<String>,
     /// Which folder the Library's Local tab is currently browsing, one path segment per level,
@@ -2428,6 +2463,7 @@ impl App {
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         crate::instance::attach(&cc.egui_ctx);
         let mut settings = crate::settings::load();
+        let local_page = local_page.map(|s| s.within(&settings.local_folders));
         // The themes folder is written on the very first run, then read — before anything that
         // names a theme, so an old settings file and `--scheme` both resolve against it.
         theme::custom::seed();
@@ -2798,6 +2834,8 @@ impl App {
             local_tracks: Vec::new(),
             local_tracks_generation: 0,
             local_view_cache: None,
+            local_links: Vec::new(),
+            local_stamp: 0,
             local_scanning: false,
             local_scan_error: None,
             local_browse_path: local_page
@@ -2889,7 +2927,7 @@ impl App {
             self.scroll_to_top = true;
         } else if matches!(self.history.current(), Route::Library)
             && self.rail_filter == RailFilter::Local
-            && !self.local_tracks.is_empty()
+            && crate::ui::local::searchable(self)
         {
             self.local_search.focus();
             self.scroll_to_top = true;
@@ -3050,6 +3088,11 @@ impl App {
         let mut themes = None;
         if focused && !self.was_focused {
             self.theme_watch.check();
+            // Back from the file manager, maybe, with songs moved about in it.
+            if !self.settings.local_folders.is_empty() && !self.local_scanning {
+                let folders = self.settings.local_folders.clone();
+                self.backend.check_local_folders(folders, self.local_stamp);
+            }
             // The desktop's theme may have changed meanwhile too. Qt's is two small files, read
             // here; GTK's is read below, if it's wanted.
             self.gtk_fresh = false;
@@ -4385,6 +4428,7 @@ impl App {
             }
             self.push_downloads_to_backend();
             self.toast("Removed download");
+            self.rescan_for_downloads();
         }
     }
 
@@ -4520,6 +4564,11 @@ impl App {
     }
 
     pub(crate) fn navigate(&mut self, route: Route) {
+        // Asked for by name, the Library is the Library, not the folder last open in it, which
+        // hides the section chips. Back and Forward still return to that folder.
+        if route == Route::Library {
+            crate::ui::local::leave(self);
+        }
         if self.history.push(route) {
             self.scroll_to_top = true;
             self.note_route_entered();
@@ -4579,7 +4628,15 @@ impl App {
     }
 
     pub(crate) fn can_go_back(&self) -> bool {
-        self.history.can_go_back()
+        self.in_local_folder() || self.history.can_go_back()
+    }
+
+    /// Whether a folder or album of the Local tab is on screen, which Back leaves for the place
+    /// it was opened from.
+    pub(crate) fn in_local_folder(&self) -> bool {
+        matches!(self.history.current(), Route::Library)
+            && self.rail_filter == RailFilter::Local
+            && crate::ui::local::inside(self)
     }
 
     pub(crate) fn can_go_forward(&self) -> bool {
@@ -4591,7 +4648,9 @@ impl App {
     /// Both clear a pending scroll-to-top: it belonged to the page being left, and Back must
     /// return to where you were, not to the top.
     pub(crate) fn back(&mut self) {
-        if self.history.back() {
+        if self.in_local_folder() {
+            crate::ui::local::up(self);
+        } else if self.history.back() {
             self.scroll_to_top = false;
             self.note_route_entered();
             self.ensure_route_loaded();
@@ -4840,11 +4899,33 @@ impl App {
         self.backend.play_album(id);
     }
 
+    /// Play a card's songs, or pause them where they are what is playing.
+    fn play_card(&mut self, id: String, tracks: Vec<Track>) {
+        // See `NowPlaying::playlist_playing`'s own doc comment: a playlist card has no per-track
+        // field naming it the way an album card reads `album_id`, so this is what lets its own
+        // play button show Pause too.
+        self.now.playlist_playing = Some((id, tracks.iter().map(|t| t.video_id.clone()).collect()));
+        if self.queue_matches(&tracks) {
+            self.toggle_playback();
+        } else {
+            self.play_collection(tracks);
+        }
+    }
+
     /// [`Self::play_album`], for a playlist card. The check matters most for a mix: fetched
     /// again it comes back as a new list without the song playing, and started over from another.
     pub(crate) fn play_playlist(&mut self, id: String) {
         if crate::ui::playlist_active(&self.now, &id) {
             self.toggle_playback();
+            return;
+        }
+        if let Some(lp) = self.local_playlists.iter().find(|p| p.id == id) {
+            let playlist = self.local_playlist_as_playlist(lp);
+            if playlist.tracks.items.is_empty() {
+                self.toast("There are no songs in it to play");
+            } else {
+                self.play_card(id, playlist.tracks.items);
+            }
             return;
         }
         self.pending_card_play = Some(id.clone());
@@ -5898,10 +5979,15 @@ impl App {
             .playlists
             .items
             .retain(|p| p.source != crate::model::PlaylistSource::Local);
-        self.library
-            .playlists
-            .items
-            .extend(self.local_playlists.iter().map(local_playlist_ref));
+        if self.local_playlists.is_empty() {
+            return;
+        }
+        let by_path = local_tracks_by_path(&self.local_tracks);
+        self.library.playlists.items.extend(
+            self.local_playlists
+                .iter()
+                .map(|lp| local_playlist_ref(lp, &by_path)),
+        );
     }
 
     // ------------------------------------------------------------------------------------------
@@ -6223,6 +6309,10 @@ impl App {
                     }
                     self.push_downloads_to_backend();
                     self.toast(&format!("Downloaded “{}”", track.title));
+                    // Once, after the last of an album.
+                    if self.download_progress.is_empty() {
+                        self.rescan_for_downloads();
+                    }
                 }
                 Event::DownloadFailed { video_id, error } => {
                     self.download_progress.remove(&video_id);
@@ -6230,12 +6320,43 @@ impl App {
                     self.toast_error(&failure_text("Could not download that track", &error));
                 }
 
-                Event::LocalScanDone { tracks } => {
+                Event::LocalScanDone(scan) => {
                     self.local_scanning = false;
                     self.local_scan_error = None;
-                    self.local_tracks = tracks;
-                    self.local_tracks_generation += 1;
+                    self.local_tracks = scan.tracks;
+                    self.local_links = scan.links;
+                    self.local_stamp = scan.stamp;
+                    crate::downloads::name_files(&self.downloads, &mut self.local_tracks);
+                    self.dress_local_tracks();
                 }
+                Event::LocalFoldersChanged => {
+                    if !self.local_scanning {
+                        self.rescan_local();
+                    }
+                }
+                Event::MusicFolderPicked(dir) => {
+                    let path = dir.to_string_lossy().into_owned();
+                    match crate::local::beside(&self.settings.local_folders, &path) {
+                        crate::local::Beside::Same => {
+                            self.toast("That folder is already here");
+                        }
+                        crate::local::Beside::Inside(outer) => {
+                            let name = crate::ui::local::folder_name;
+                            let (inner, outer) = (name(&path), name(&outer));
+                            self.toast(&format!(
+                                "“{inner}” is now listed on its own, not in “{outer}”"
+                            ));
+                            self.update_settings(ctx, |s| s.local_folders.push(path));
+                        }
+                        crate::local::Beside::Apart => {
+                            self.update_settings(ctx, |s| s.local_folders.push(path));
+                        }
+                    }
+                }
+                Event::FolderCoverPicked { folder, kept } => match kept {
+                    Ok(kept) => self.set_folder_cover(&folder, Some(&kept)),
+                    Err(why) => self.toast_error(&why),
+                },
                 Event::LocalScanFailed { error } => {
                     self.local_scanning = false;
                     self.local_scan_error = Some(error);
@@ -6338,16 +6459,7 @@ impl App {
                     if !tracks.is_empty() && self.pending_card_play.as_deref() == Some(&id) =>
                 {
                     self.pending_card_play = None;
-                    // See `NowPlaying::playlist_playing`'s own doc comment: a playlist card has
-                    // no per-track field naming it the way an album card reads `album_id`, so
-                    // this is what lets its own play button show Pause too.
-                    self.now.playlist_playing =
-                        Some((id, tracks.iter().map(|t| t.video_id.clone()).collect()));
-                    if self.queue_matches(&tracks) {
-                        self.toggle_playback();
-                    } else {
-                        self.play_collection(tracks);
-                    }
+                    self.play_card(id, tracks);
                 }
                 Event::CardTracksReady { .. } => {}
 
@@ -8281,12 +8393,80 @@ impl App {
             && self.queue_matches(tracks)
     }
 
+    /// The download folder is often inside a music folder, which then has a song more or less.
+    fn rescan_for_downloads(&mut self) {
+        let inside = crate::downloads::dir().is_ok_and(|dir| {
+            let dir = dir.to_string_lossy();
+            crate::local::beside(&self.settings.local_folders, &dir) != crate::local::Beside::Apart
+        });
+        if inside {
+            self.rescan_local();
+        }
+    }
+
     /// Read the configured folders again, for files added, changed or taken away since.
     pub(crate) fn rescan_local(&mut self) {
         self.local_scanning = true;
         self.local_scan_error = None;
         self.backend
             .scan_local_folders(self.settings.local_folders.clone());
+    }
+
+    /// Have a folder of local files wear the cover kept for it, or go back to its songs' own.
+    fn set_folder_cover(&mut self, folder: &std::path::Path, kept: Option<&std::path::Path>) {
+        let folder = crate::folder_covers::key(folder);
+        let ctx = self.ctx.clone();
+        self.update_settings(&ctx, |s| match kept {
+            Some(kept) => {
+                let kept = kept.to_string_lossy().into_owned();
+                s.folder_covers.insert(folder, kept);
+            }
+            None => {
+                s.folder_covers.remove(&folder);
+                s.folder_covers_on_songs.remove(&folder);
+            }
+        });
+        if let Ok(dir) = crate::folder_covers::dir() {
+            crate::folder_covers::sweep(&self.settings.folder_covers, &dir);
+        }
+        self.dress_local_tracks();
+    }
+
+    /// Whether the songs in a folder without a cover of their own wear the one chosen for it.
+    fn set_folder_cover_on_songs(&mut self, folder: &std::path::Path, on: bool) {
+        let folder = crate::folder_covers::key(folder);
+        let ctx = self.ctx.clone();
+        self.update_settings(&ctx, |s| {
+            if on {
+                s.folder_covers_on_songs.insert(folder);
+            } else {
+                s.folder_covers_on_songs.remove(&folder);
+            }
+        });
+        self.dress_local_tracks();
+    }
+
+    /// Put the chosen folder covers on the scanned songs, and tell what is built from them.
+    fn dress_local_tracks(&mut self) {
+        if let Ok(dir) = crate::folder_covers::dir() {
+            crate::folder_covers::dress(
+                &mut self.local_tracks,
+                &self.settings.folder_covers,
+                &self.settings.folder_covers_on_songs,
+                &dir,
+            );
+        }
+        self.local_tracks_generation += 1;
+        // Their covers are the songs' own.
+        self.resync_local_playlists();
+        self.refresh_open_local_playlist();
+        // The queue has copies of them.
+        let by_path = local_tracks_by_path(&self.local_tracks);
+        for t in self.q.tracks_mut().iter_mut().chain(&mut self.now.track) {
+            if let Some(scanned) = t.local_path.as_deref().and_then(|p| by_path.get(p)) {
+                t.thumbnail.clone_from(&scanned.thumbnail);
+            }
+        }
     }
 
     /// One handler for every song menu in the app, so the pages forward the choice rather
@@ -8388,7 +8568,10 @@ impl App {
                 // other local playlists, so this id names one — `video_id` is that track's
                 // canonical path, per `Track.local_path`'s own doc comment.
                 if self.is_local_playlist(&playlist_id) {
-                    self.add_to_local_playlist(&playlist_id, std::path::PathBuf::from(video_id));
+                    match self.add_to_local_playlist(&playlist_id, vec![video_id.into()]) {
+                        0 => self.toast_error("Already in that playlist"),
+                        _ => self.toast("Saved to playlist"),
+                    }
                     return;
                 }
                 if !self.signed_in() {
@@ -8489,14 +8672,12 @@ impl App {
                 video_ids,
             } => {
                 if self.is_local_playlist(&playlist_id) {
-                    let n = video_ids.len();
-                    for video_id in video_ids {
-                        self.add_to_local_playlist(
-                            &playlist_id,
-                            std::path::PathBuf::from(video_id),
-                        );
+                    let files = video_ids.into_iter().map(std::path::PathBuf::from);
+                    match self.add_to_local_playlist(&playlist_id, files.collect()) {
+                        0 => self.toast(&format!("Already in {title}")),
+                        1 => self.toast(&format!("Saved 1 song to {title}")),
+                        n => self.toast(&format!("Saved {n} songs to {title}")),
                     }
-                    self.toast(&format!("Saved {n} songs to {title}"));
                     return;
                 }
                 if !self.signed_in() {
@@ -8534,6 +8715,35 @@ impl App {
                 };
             }
             RowAction::RescanLocal => self.rescan_local(),
+            RowAction::OpenFolder(dir) => {
+                crate::open_url(&crate::local::plain_path(&dir).to_string_lossy());
+            }
+            RowAction::GoToLocalFolder(file) => {
+                if crate::ui::local::show_folder_of(self, &file) {
+                    if self.fs.open {
+                        let ctx = self.ctx.clone();
+                        self.fs_exit(&ctx);
+                    }
+                } else {
+                    self.toast("Its folder isn't one of your music folders any more");
+                }
+            }
+            RowAction::ChooseFolderCover(folder) => self.backend.pick_folder_cover(folder),
+            RowAction::RemoveFolderCover(folder) => self.set_folder_cover(&folder, None),
+            RowAction::FolderCoverOnSongs(folder, on) => {
+                self.set_folder_cover_on_songs(&folder, on);
+            }
+            RowAction::RemoveLocalFolder(folder) => {
+                let ctx = self.ctx.clone();
+                self.update_settings(&ctx, |s| {
+                    s.local_folders.retain(|f| *f != folder);
+                    s.local_collapsed.retain(|f| *f != folder);
+                });
+                self.toast(&format!(
+                    "Removed “{}”. Its files weren't touched.",
+                    crate::ui::local::folder_name(&folder)
+                ));
+            }
             RowAction::PageLibrary {
                 album,
                 write,
@@ -9076,24 +9286,40 @@ impl App {
         self.local_playlists.iter().any(|p| p.id == id)
     }
 
-    /// Appends one file to a local playlist and saves immediately — the same "no server, so no
-    /// need for an `Event` round trip" reasoning as `create_local_playlist`. Silently does
-    /// nothing if `id` doesn't name a local playlist (defensive; `row_menu`'s own filter should
-    /// already prevent this from ever being called that way).
-    fn add_to_local_playlist(&mut self, id: &str, path: std::path::PathBuf) {
+    /// Appends the files not in it yet to a local playlist, saves immediately — the same "no
+    /// server, so no need for an `Event` round trip" reasoning as `create_local_playlist` — and
+    /// returns how many that were. Silently does nothing if `id` doesn't name a local playlist
+    /// (defensive; `row_menu`'s own filter should already prevent this from ever being called
+    /// that way).
+    fn add_to_local_playlist(&mut self, id: &str, files: Vec<std::path::PathBuf>) -> usize {
         let Some(playlist) = self.local_playlists.iter_mut().find(|p| p.id == id) else {
-            return;
+            return 0;
         };
-        if playlist.track_paths.contains(&path) {
-            self.toast_error("Already in that playlist");
-            return;
+        let added = add_paths(&mut playlist.track_paths, files);
+        if added == 0 {
+            return 0;
         }
-        playlist.track_paths.push(path);
         if let Err(e) = crate::local_playlists::save(&self.local_playlists) {
             tracing::warn!(error = %format!("{e:#}"), "could not save local playlists");
         }
         self.resync_local_playlists();
-        self.toast("Saved to playlist");
+        self.refresh_open_local_playlist();
+        added
+    }
+
+    /// Build the local playlist on screen again: its songs or their covers changed under it.
+    fn refresh_open_local_playlist(&mut self) {
+        let open = self
+            .playlist
+            .as_ref()
+            .filter(|p| p.source == crate::model::PlaylistSource::Local);
+        let Some(lp) = open.and_then(|p| self.local_playlists.iter().find(|lp| lp.id == p.id))
+        else {
+            return;
+        };
+        self.playlist = Some(self.local_playlist_as_playlist(lp));
+        self.playlist_original_order = None;
+        self.sort_playlist(self.playlist_sort);
     }
 
     /// Open the rename editor for the currently loaded playlist.
@@ -9695,10 +9921,10 @@ impl App {
         self.playlist_original_order = None;
         if is_local {
             // No `set_video_id`/`before_set_video_id` to send anywhere — a local playlist's
-            // order is just this `Vec`'s order, so the reorder `reorder_tracks` already did to
-            // `playlist.tracks.items` is rebuilt straight back into `track_paths`.
+            // order is just `track_paths`'s. The songs on screen are not all of them: one on a
+            // drive that is not plugged in is still in the playlist, and keeps its place.
             let playlist_id = playlist.id.clone();
-            let track_paths: Vec<std::path::PathBuf> = playlist
+            let shown: Vec<std::path::PathBuf> = playlist
                 .tracks
                 .items
                 .iter()
@@ -9709,7 +9935,7 @@ impl App {
                 .iter_mut()
                 .find(|p| p.id == playlist_id)
             {
-                lp.track_paths = track_paths;
+                reorder_paths(&mut lp.track_paths, shown);
             }
             if let Err(e) = crate::local_playlists::save(&self.local_playlists) {
                 tracing::warn!(error = %format!("{e:#}"), "could not save local playlists");
@@ -10612,6 +10838,49 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    /// Sorting out a local playlist on screen leaves the songs that can't be found now, on a
+    /// drive that is not plugged in, where they were.
+    #[test]
+    fn a_reorder_keeps_the_songs_not_on_screen() {
+        let files = |names: &[&str]| -> Vec<std::path::PathBuf> {
+            names.iter().map(std::path::PathBuf::from).collect()
+        };
+        let mut paths = files(&["a", "away", "b", "c", "gone"]);
+        reorder_paths(&mut paths, files(&["c", "a", "b"]));
+        assert_eq!(paths, files(&["c", "away", "a", "b", "gone"]));
+
+        assert_eq!(add_paths(&mut paths, files(&["b", "new", "new", "d"])), 2);
+        assert_eq!(paths[5..], files(&["new", "d"]));
+        assert_eq!(add_paths(&mut paths, files(&["a"])), 0);
+    }
+
+    #[test]
+    fn a_local_playlist_wears_its_first_cover() {
+        let file = |name: &str, cover: Option<&str>| Track {
+            local_path: Some(Arc::from(std::path::Path::new(name))),
+            thumbnail: cover.map(Arc::from),
+            ..track(name)
+        };
+        let scanned = [
+            file("/m/a.mp3", None),
+            file("/m/b.mp3", Some("local-cover:/m/b.mp3")),
+            file("/m/c.mp3", Some("local-cover:/m/c.mp3")),
+        ];
+        let playlist = crate::local_playlists::LocalPlaylist {
+            id: "local:1".to_owned(),
+            title: "Mine".to_owned(),
+            track_paths: ["/m/a.mp3", "/m/gone.mp3", "/m/c.mp3", "/m/b.mp3"]
+                .map(std::path::PathBuf::from)
+                .to_vec(),
+        };
+        let page = build_local_playlist(&playlist, &scanned);
+        let ids: Vec<&str> = page.tracks.items.iter().map(|t| &*t.video_id).collect();
+        assert_eq!(ids, ["/m/a.mp3", "/m/c.mp3", "/m/b.mp3"]);
+        assert_eq!(page.thumbnail.as_deref(), Some("local-cover:/m/c.mp3"));
+        let row = local_playlist_ref(&playlist, &local_tracks_by_path(&scanned));
+        assert_eq!(row.thumbnail, page.thumbnail);
+    }
+
     #[test]
     fn local_pages_parse_from_the_command_line() {
         use crate::ui::local::{Mode, Start};
