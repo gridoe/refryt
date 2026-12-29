@@ -114,6 +114,12 @@ const SETTLE: Duration = Duration::from_secs(3);
 /// The longest a background refresh may take, page load included, before it gives up.
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Shown when the page's own process keeps dying, which otherwise leaves an empty window that
+/// never says why (#62).
+#[cfg(target_os = "linux")]
+const PAGE_CRASHED: &str = "The sign-in page keeps crashing on this computer. Use \"Or paste \
+cookies\" in Settings instead";
+
 /// Why a background refresh came back empty.
 const NOT_REMEMBERED: &str = "the saved sign-in has ended; sign in again";
 
@@ -225,6 +231,16 @@ async fn run_child(silent: bool) -> Result<String> {
             bail!("the sign-in window returned an empty session");
         }
         return Ok(cookie);
+    }
+
+    // What GTK, WebKit and the graphics driver printed goes in the log: only one line of it is
+    // shown, and the rest is often the only clue to a page that never appeared. Not for a
+    // background refresh, which fails whenever Google has ended the session.
+    if !silent {
+        let printed = String::from_utf8_lossy(&output.stderr);
+        let lines: Vec<&str> = printed.lines().filter(|l| !l.trim().is_empty()).collect();
+        let tail = lines[lines.len().saturating_sub(30)..].join("\n");
+        tracing::warn!(status = %output.status, "the sign-in window printed:\n{tail}");
     }
 
     // A crash leaves no reason of ours behind, only whatever GTK or WebKit last warned about
@@ -568,7 +584,8 @@ fn run_window(silent: bool) -> Result<String> {
     use std::rc::Rc;
 
     use gtk::prelude::*;
-    use wry::WebViewBuilderExtUnix;
+    use webkit2gtk::WebViewExt;
+    use wry::{WebViewBuilderExtUnix, WebViewExtUnix};
 
     let dir = profile_dir()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
@@ -599,10 +616,11 @@ fn run_window(silent: bool) -> Result<String> {
             }
         }
     };
+    let start = if silent { REFRESH_URL } else { SIGN_IN_URL };
     let mut context = WebContext::new(Some(dir));
     let webview = Rc::new(
         WebViewBuilder::new_with_web_context(&mut context)
-            .with_url(if silent { REFRESH_URL } else { SIGN_IN_URL })
+            .with_url(start)
             .with_on_page_load_handler(on_load)
             .build_gtk(&vbox)
             .context(
@@ -623,6 +641,24 @@ fn run_window(silent: bool) -> Result<String> {
             gtk::main_quit();
             glib::Propagation::Proceed
         });
+    }
+    {
+        // The page runs in a process of WebKit's own. When that dies this window stays up,
+        // empty or frozen. Once can be chance, so the page is opened again; a second time is a
+        // machine it does not work on, usually because of its graphics driver.
+        let outcome = Rc::clone(&outcome);
+        let crashed = Cell::new(false);
+        webview
+            .webview()
+            .connect_web_process_terminated(move |page, reason| {
+                eprintln!("the sign-in page's process ended: {reason:?}");
+                if !crashed.replace(true) {
+                    page.load_uri(start);
+                    return;
+                }
+                *outcome.borrow_mut() = Some(Err(anyhow!(PAGE_CRASHED)));
+                gtk::main_quit();
+            });
     }
     {
         let outcome = Rc::clone(&outcome);

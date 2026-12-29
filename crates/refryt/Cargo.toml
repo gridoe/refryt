@@ -110,6 +110,9 @@ wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 # the module doc. Building needs `webkit2gtk-4.1` and `libsoup-3.0` development packages, which
 # most desktops already carry; the AppImage does not bundle WebKitGTK, so the host's is used.
 wry = { version = "0.57", default-features = false, features = ["os-webview"] }
+# For the one signal wry does not pass on: the page's process ending (`webview_login.rs`). Pinned
+# to the version wry itself pulls in, so this is an edge onto a crate already compiled.
+webkit2gtk = "2.0.2"
 # The tray icon (`tray.rs`): a StatusNotifierItem over D-Bus. Used directly rather than through
 # `tray-icon`, whose ksni backend this is, because only ksni itself can register without a
 # well-known bus name, which a Flatpak needs (Flathub does not grant the name). The features are

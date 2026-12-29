@@ -4930,6 +4930,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-plasma",
+ "webkit2gtk",
  "windows",
  "windows-sys 0.52.0",
  "wry",
